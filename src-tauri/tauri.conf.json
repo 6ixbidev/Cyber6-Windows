@@ -1,0 +1,83 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Cyber6",
+  "mainBinaryName": "Cyber6",
+  "version": "1.0.0",
+  "identifier": "com.cyber6.windows",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+    },
+    "windows": [
+      {
+        "center": true,
+        "height": 1080,
+        "label": "main",
+        "minHeight": 500,
+        "minWidth": 720,
+        "resizable": true,
+        "title": "Cyber6",
+        "width": 1920,
+        "maximized": true
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "category": "Utility",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "longDescription": "One Windows client for V2Ray, WireGuard/AmneziaWG and MASQUE.",
+    "resources": {
+      "../resources/cores/bin/xray.exe": "binaries/xray.exe",
+      "../resources/cores/bin/sing-box.exe": "binaries/sing-box.exe",
+      "../resources/cores/bin/usque.exe": "binaries/usque.exe",
+      "../resources/cores/bin/hev-socks5-tunnel.exe": "binaries/hev-socks5-tunnel.exe",
+      "../resources/cores/bin/wintun.dll": "binaries/wintun.dll",
+      "../resources/cores/bin/libcronet.dll": "binaries/libcronet.dll",
+      "../resources/cores/bin/geoip.dat": "binaries/geoip.dat",
+      "../resources/cores/bin/geosite.dat": "binaries/geosite.dat",
+      "../resources/cores/licenses/xray-LICENSE.txt": "licenses/xray-LICENSE.txt",
+      "../resources/cores/licenses/sing-box-lx-LICENSE.txt": "licenses/sing-box-lx-LICENSE.txt",
+      "../resources/cores/licenses/usque-LICENSE.txt": "licenses/usque-LICENSE.txt",
+      "../resources/cores/licenses/wintun-LICENSE.txt": "licenses/wintun-LICENSE.txt",
+      "../resources/cores/licenses/hev-socks5-tunnel-LICENSE.txt": "licenses/hev-socks5-tunnel-LICENSE.txt",
+      "../resources/cores/manifest.json": "licenses/cores-manifest.json"
+    },
+    "shortDescription": "Cyber6 VPN client for Windows",
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "Cyber6",
+    "license": "GPL-3.0-or-later",
+    "externalBin": [
+      "binaries/Cyber6Helper"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "nsis/hooks.nsh",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "languages": [
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "template": "nsis/installer.nsi"
+      }
+    }
+  }
+}

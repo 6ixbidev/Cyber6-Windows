@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for the main window: core app commands only. No shell, no arbitrary filesystem access from the webview.","local":true,"windows":["main"],"permissions":["core:default"]}}

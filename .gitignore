@@ -1,0 +1,41 @@
+# Dependencies and build output
+node_modules/
+dist/
+target/
+src-tauri/target/
+crates/*/target/
+*.log
+
+# Core binaries are fetched at packaging time from official sources
+# (see docs/CORES.md); never commit them.
+src-tauri/binaries/
+resources/cores/bin/
+resources/cores/archives/
+resources/cores/licenses/
+*.exe
+*.dll
+*.zip
+
+# Local secrets / injected release configuration must never be committed.
+.env
+.env.*
+!.env.example
+release-config.local.json
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Editor / OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+resources/cores/bin-x86/
+resources/cores/bin-arm64/

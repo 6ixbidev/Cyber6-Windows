@@ -1,0 +1,21 @@
+[package]
+name = "cyber6-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cyber6 platform-independent core: profile models, import parsers, persistence, health rules, core-process supervisor. Shared by the Tauri app and the future Windows privileged helper service."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+percent-encoding = "2"
+url = "2"
+# Cloudflare WARP/MASQUE provisioning (cloudflare.rs): vetted pure-Rust
+# crypto, no C toolchain, cross-compiles to x86_64-pc-windows-gnu.
+# Randomness comes from getrandom (OS CSPRNG: BCryptGenRandom on
+# Windows) fed into the key constructors, avoiding rand_core version
+# coupling between the curve crates.
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+p256 = { version = "0.13", default-features = false, features = ["alloc", "arithmetic", "ecdsa", "pkcs8"] }
+getrandom = "0.3"

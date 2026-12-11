@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2026-12-09",
+  "platform": "windows-x64",
+  "notes": [
+    "Every pin below was re-verified on 2026-12-09 against the official upstream release page (GitHub Releases API digest + downloaded archive SHA-256, or wintun.net for Wintun).",
+    "All five components have an official Windows x64 build; no build-from-source fallback is needed and no third-party binary is used.",
+    "Binaries and archives are fetched at packaging time by scripts/fetch-cores.ps1 / scripts/fetch-cores.sh and must never be committed (see docs/CORES.md for the .gitignore entries).",
+    "Xray and hev-socks5-tunnel archives also bundle a wintun.dll; it is deliberately not extracted. The single shipped wintun.dll comes from the official Wintun archive below.",
+    "The hev-socks5-tunnel official Windows archive contains the .exe only (plus its bundled wintun.dll), no hev .dll for FFI. If an FFI DLL is ever required it must be built from the pinned source tag, not taken from a third party."
+  ],
+  "cores": [
+    {
+      "archive": {
+        "fileName": "Xray-windows-64.zip",
+        "sha256": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d",
+        "sizeBytes": 16697596,
+        "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip"
+      },
+      "containedBinaries": [
+        "xray.exe",
+        "wintun.dll (bundled, not extracted)"
+      ],
+      "extract": [
+        {
+          "member": "xray.exe",
+          "output": "xray.exe"
+        },
+        {
+          "member": "geoip.dat",
+          "output": "geoip.dat"
+        },
+        {
+          "member": "geosite.dat",
+          "output": "geosite.dat"
+        }
+      ],
+      "id": "xray",
+      "license": {
+        "member": "LICENSE",
+        "name": "Mozilla Public License 2.0",
+        "output": "xray-LICENSE.txt",
+        "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
+        "spdx": "MPL-2.0"
+      },
+      "name": "Xray-core",
+      "releaseUrl": "https://github.com/XTLS/Xray-core/releases/tag/v26.11.9",
+      "role": "VLESS/VMess/Trojan/Shadowsocks engine (Xray only, no sing-box fallback)",
+      "upstream": "https://github.com/XTLS/Xray-core",
+      "version": "v26.11.9"
+    },
+    {
+      "archive": {
+        "fileName": "sing-box-1.14.8-lx.52-windows-amd64.zip",
+        "sha256": "9ce34dddb3af1ff16685247e464335ad2b643cbcc0aca99a0f750ff71b994c4b",
+        "sizeBytes": 30563654,
+        "url": "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.8-lx.52/sing-box-1.14.8-lx.52-windows-amd64.zip"
+      },
+      "containedBinaries": [
+        "sing-box.exe",
+        "libcronet.dll"
+      ],
+      "extract": [
+        {
+          "member": "sing-box-1.14.8-lx.52-windows-amd64/sing-box.exe",
+          "output": "sing-box.exe"
+        },
+        {
+          "member": "sing-box-1.14.8-lx.52-windows-amd64/libcronet.dll",
+          "output": "libcronet.dll"
+        }
+      ],
+      "id": "sing-box-lx",
+      "license": {
+        "member": "sing-box-1.14.8-lx.52-windows-amd64/LICENSE",
+        "name": "GNU General Public License v3.0 or later, with the sing-box name/association clause",
+        "output": "sing-box-lx-LICENSE.txt",
+        "sha256": "650d5e3b99a446fb38e820fa87a49562e0c79eab868fff58618ac487a58e554c",
+        "spdx": "GPL-3.0-or-later"
+      },
+      "name": "sing-box-lx",
+      "releaseUrl": "https://github.com/Leadaxe/sing-box-lx/releases/tag/v1.14.8-lx.52",
+      "role": "WireGuard/AmneziaWG, MASQUE, Hysteria2/TUIC engine (plain SagerNet sing-box not bundled; the lx fork has an official Windows amd64 build)",
+      "upstream": "https://github.com/Leadaxe/sing-box-lx",
+      "version": "1.14.8-lx.52"
+    },
+    {
+      "archive": {
+        "fileName": "usque_4.2.1_windows_amd64.zip",
+        "sha256": "f6f7f0a1a2bc9bcc15cf563ec1f892d00690a92c086b23ed3211b802209099e7",
+        "sizeBytes": 5158958,
+        "url": "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_windows_amd64.zip"
+      },
+      "containedBinaries": [
+        "usque.exe"
+      ],
+      "extract": [
+        {
+          "member": "usque.exe",
+          "output": "usque.exe"
+        }
+      ],
+      "id": "usque",
+      "license": {
+        "member": "LICENSE.md",
+        "name": "MIT License",
+        "output": "usque-LICENSE.txt",
+        "sha256": "b3e9fec720528afc8d92644ee0ec9b2659324970dea9d34d8c547c783124fd4b",
+        "spdx": "MIT"
+      },
+      "name": "usque",
+      "releaseUrl": "https://github.com/Diniboy1123/usque/releases/tag/v4.2.1",
+      "role": "MASQUE (WARP) parity/fallback engine; upstream warns only Linux amd64 was tested, Windows nativetun needs wintun.dll beside the exe, admin rights and manual routing",
+      "upstream": "https://github.com/Diniboy1123/usque",
+      "version": "v4.2.1"
+    },
+    {
+      "archive": {
+        "fileName": "wintun-0.14.1.zip",
+        "sha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51",
+        "sizeBytes": 750540,
+        "url": "https://www.wintun.net/builds/wintun-0.14.1.zip"
+      },
+      "containedBinaries": [
+        "wintun/bin/amd64/wintun.dll",
+        "wintun/bin/arm64/wintun.dll",
+        "wintun/bin/arm/wintun.dll",
+        "wintun/bin/x86/wintun.dll"
+      ],
+      "extract": [
+        {
+          "member": "wintun/bin/amd64/wintun.dll",
+          "output": "wintun.dll"
+        }
+      ],
+      "id": "wintun",
+      "license": {
+        "member": "wintun/LICENSE.txt",
+        "name": "Wintun Prebuilt Binaries License (source is GPL-2.0; the signed prebuilt DLLs ship under this license)",
+        "output": "wintun-LICENSE.txt",
+        "sha256": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2",
+        "spdx": "LicenseRef-Wintun-Prebuilt-Binaries"
+      },
+      "name": "Wintun",
+      "releaseUrl": "https://www.wintun.net/",
+      "role": "Signed TUN driver DLL (amd64), shipped unmodified beside the cores that load it",
+      "upstream": "https://www.wintun.net/",
+      "version": "0.14.1"
+    },
+    {
+      "archive": {
+        "fileName": "hev-socks5-tunnel-win-x64.zip",
+        "sha256": "cd29efd53b03948e234bf94cd111e11e3504156e6b1f8c5d575c15dfbbc5bf5e",
+        "sizeBytes": 452461,
+        "url": "https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-win-x64.zip"
+      },
+      "containedBinaries": [
+        "hev-socks5-tunnel.exe",
+        "wintun.dll (bundled, not extracted)"
+      ],
+      "extract": [
+        {
+          "member": "hev-socks5-tunnel/hev-socks5-tunnel.exe",
+          "output": "hev-socks5-tunnel.exe"
+        }
+      ],
+      "id": "hev-socks5-tunnel",
+      "license": {
+        "name": "MIT License",
+        "note": "The official Windows archive contains no license file, so the license is fetched from the pinned upstream tag and hash-verified.",
+        "output": "hev-socks5-tunnel-LICENSE.txt",
+        "sha256": "3cca1a91ca82e9b9c41852945ef15858f932828ceeb765b86bc1fe3f39127514",
+        "spdx": "MIT",
+        "url": "https://raw.githubusercontent.com/heiher/hev-socks5-tunnel/2.21.0/LICENSE"
+      },
+      "name": "hev-socks5-tunnel",
+      "releaseUrl": "https://github.com/heiher/hev-socks5-tunnel/releases/tag/2.21.0",
+      "role": "tun2socks front-end for the Xray SOCKS inbound (loads wintun.dll at runtime, needs admin). Chosen over xjasonlyu/tun2socks, which also has an official Windows amd64 build (v2.7.0, verified 2026-12-09) but is not bundled.",
+      "upstream": "https://github.com/heiher/hev-socks5-tunnel",
+      "version": "2.21.0"
+    }
+  ],
+  "linuxRig": {
+    "cores": [
+      {
+        "archive": {
+          "fileName": "Xray-linux-64.zip",
+          "sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+          "sizeBytes": 16754078,
+          "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
+        },
+        "containedBinaries": [
+          "xray"
+        ],
+        "extract": [
+          {
+            "member": "xray",
+            "output": "xray"
+          },
+          {
+            "member": "geoip.dat",
+            "output": "geoip.dat"
+          },
+          {
+            "member": "geosite.dat",
+            "output": "geosite.dat"
+          },
+          {
+            "member": "LICENSE",
+            "output": "LICENSE"
+          }
+        ],
+        "id": "xray",
+        "name": "Xray-core",
+        "version": "v26.11.9"
+      },
+      {
+        "archive": {
+          "fileName": "sing-box-1.14.8-lx.52-linux-amd64.tar.gz",
+          "sha256": "5d28d4a4b871136a667f099a2649dcd6642faba96c98dd92a4aa2a3efee5c31d",
+          "sizeBytes": 31322505,
+          "url": "https://github.com/Leadaxe/sing-box-lx/releases/download/v1.14.8-lx.52/sing-box-1.14.8-lx.52-linux-amd64.tar.gz"
+        },
+        "containedBinaries": [
+          "sing-box"
+        ],
+        "extract": [
+          {
+            "member": "sing-box-1.14.8-lx.52-linux-amd64/sing-box",
+            "output": "sing-box"
+          },
+          {
+            "member": "sing-box-1.14.8-lx.52-linux-amd64/LICENSE",
+            "output": "LICENSE"
+          }
+        ],
+        "id": "sing-box-lx",
+        "name": "sing-box-lx",
+        "version": "1.14.8-lx.52"
+      }
+    ],
+    "notes": "Linux amd64 builds of the same pinned Xray and sing-box-lx, for config validation on the Linux rig only. Not shipped in the Windows package. Fetch with: scripts/fetch-cores.sh --linux-rig [dir] (default /tmp/cyber6-cores-linux)."
+  }
+}

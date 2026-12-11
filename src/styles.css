@@ -1,0 +1,443 @@
+/* Cyber6 palette — exact Android Ui.kt values.
+   Dark: BG #030B16, CARD #071627, NEON #159BFF.
+   Light: BG #E6EDF4, CARD #F7FAFC, NEON #0077B6. */
+:root, html[data-theme="dark"] {
+  --bg: #030b16; --card: #071627; --card-pressed: #0b2138;
+  --border: #174a73; --neon: #159bff; --neon-soft: #62c7ff;
+  --neon-glow: rgba(21,155,255,.2); --neon-tint: rgba(21,155,255,.08);
+  --turq: #2477ff; --green: #34d17b; --red: #ef7d7d; --purple: #a855f7;
+  --text: #ffffff; --secondary: #9aa7b4; --muted: #5c6b7a;
+  --warning: #ffb74d; --on-neon: #02141c; --good: #69f0ae;
+  --ping-yellow: #ffd60a; --ping-orange: #ff7a1a; --idle-dot: #5c6b7a;
+  --shadow: none;
+}
+html[data-theme="light"] {
+  --bg: #e6edf4; --card: #f7fafc; --card-pressed: #dceaf3;
+  --border: #b7ccdc; --neon: #0077b6; --neon-soft: #0096c7;
+  --neon-glow: rgba(0,119,182,.2); --neon-tint: rgba(0,119,182,.12);
+  --turq: #008f7a; --green: #14804a; --red: #d64545; --purple: #9333ea;
+  --text: #102a43; --secondary: #486581; --muted: #627d98;
+  --warning: #c77400; --on-neon: #ffffff; --good: #14804a;
+  --ping-yellow: #b58900; --ping-orange: #e85d04; --idle-dot: #9fb3c8;
+  --shadow: 0 3px 10px rgba(16,42,67,.12);
+}
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body { margin: 0; font-family: "Segoe UI", Tahoma, system-ui, sans-serif; background: var(--bg); color: var(--text); overflow: hidden; }
+button { font: inherit; cursor: pointer; color: inherit; }
+button:disabled { opacity: .55; cursor: default; }
+input, textarea, select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
+input:focus, textarea:focus, select:focus { outline: 2px solid var(--neon); outline-offset: 0; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* Fullscreen shell: top bar / content / bottom protocol bar in one
+   100dvh frame. Home never scrolls; sub-screens scroll internally. */
+.app { height: 100dvh; display: flex; flex-direction: column; overflow: hidden;
+  background: radial-gradient(1100px 640px at 72% 22%, var(--neon-glow), transparent 62%), var(--bg); }
+.topbar { position: relative; flex: 0 0 auto; display: flex; align-items: center;
+  height: clamp(52px, 8vh, 86px); padding: 0 clamp(14px, 2vw, 34px);
+  border-bottom: 1px solid var(--border); }
+.icon-btn { width: 44px; height: 44px; border-radius: 12px; border: none; background: transparent; font-size: 20px; line-height: 1; }
+.icon-btn:hover { background: var(--card-pressed); }
+/* Hamburger is physically top-left in both languages (user rule). */
+.topbar .burger { position: absolute; left: clamp(14px, 2vw, 34px); font-size: clamp(20px, 3vh, 30px); }
+.topbar-logo { margin: 0 auto; font-weight: 800; letter-spacing: .02em;
+  font-size: clamp(22px, 3.6vh, 38px); color: var(--text); }
+.topbar-logo span { color: var(--neon); }
+.topbar-spacer { width: 44px; }
+.main { flex: 1; min-height: 0; width: 100%; max-width: 860px; margin: 0 auto;
+  padding: 6px 20px 40px; overflow-y: auto; }
+.main.home-main { max-width: none; padding: 0; overflow: hidden; }
+
+/* drawer */
+.scrim { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 40; }
+.drawer { position: fixed; top: 0; bottom: 0; inset-inline-start: 0; width: min(320px, 88vw); background: var(--card); border-inline-end: 1px solid var(--border); z-index: 50; display: flex; flex-direction: column; padding: 20px 14px; overflow-y: auto; box-shadow: var(--shadow); }
+.drawer-head { padding: 4px 8px 16px; text-align: center; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
+.drawer-head .brand { font-size: 21px; font-weight: 800; margin-top: 6px; }
+.drawer-head .sub { color: var(--secondary); font-size: 13px; margin-top: 2px; }
+.drawer nav { display: flex; flex-direction: column; gap: 2px; }
+.drawer-item { display: flex; align-items: center; gap: 12px; text-align: start; padding: 12px 10px; border: none; border-radius: 12px; background: transparent; }
+.drawer-item:hover { background: var(--card-pressed); }
+.drawer-item.active { background: var(--card-pressed); border: 1px solid var(--neon); font-weight: 700; }
+.drawer-item.active .glyph { color: var(--neon); }
+.drawer-item .glyph { width: 22px; text-align: center; color: var(--neon); }
+.drawer-item .val { margin-inline-start: auto; color: var(--secondary); font-size: 13px; }
+.drawer-foot { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
+.drawer-foot label { color: var(--text); font-size: 14px; }
+.drawer-seg-row { display: flex; align-items: center; gap: 12px; }
+.drawer-seg-row label { flex: 1; }
+.drawer-seg-row .segment { flex: 2; }
+.segment { display: flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+.segment button { flex: 1; padding: 8px 4px; border: none; background: var(--card); color: var(--secondary); }
+.segment button.active { background: var(--neon); color: var(--on-neon); font-weight: 700; }
+
+/* hero — approved fullscreen layout: cards one side, connect ring
+   the other, everything inside one frame, scaling with the window
+   (clamp/vw/vh), never scrolling. */
+.hero { position: relative; height: 100%; display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+  align-items: center; gap: clamp(16px, 3vw, 56px);
+  padding: clamp(10px, 2.5vh, 30px) clamp(20px, 4.5vw, 90px); }
+/* Android compact bottom group: anchored to the bottom of the
+   hero (spacer above absorbs slack), so Download/Upload
+   appearing on connect pushes only the Selected line up and
+   the info card stays put — no jump between states. */
+.home-cards { display: flex; flex-direction: column; justify-content: flex-end;
+  align-self: stretch; padding-bottom: clamp(6px, 2vh, 24px);
+  gap: clamp(10px, 2.6vh, 30px); width: min(800px, 100%); margin-inline: auto; min-width: 0; }
+.home-connect { display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: clamp(4px, 1.4vh, 16px); min-width: 0; }
+/* Connect ring — Android ConnectButtonView geometry/alphas at
+   248dp (see HeroRing in App.tsx). Accent changes animate 450 ms
+   accelerate-decelerate (Android Argb animator; cubic-bezier
+   .42,0,.58,1 is its cosine curve) on stroke/fill/stop-color.
+   Everything that moves is transform/opacity only. */
+.ring-wrap { position: relative; flex: 0 0 auto;
+  width: clamp(190px, min(33vw, 46vh), 475px); aspect-ratio: 1;
+  transition: transform .16s cubic-bezier(.42,0,.58,1); will-change: transform; }
+/* Press dip: whole ring to .965 in 110 ms, release 160 ms. */
+.ring-wrap:active { transform: scale(.965); transition-duration: .11s; }
+.ring-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ring-glow { fill: none; stroke: var(--glow-accent); stroke-width: 38; opacity: .118; }
+.ring-band { fill: none; stroke: var(--accent); stroke-width: 26; opacity: .373; }
+.ring-core { fill: none; stroke: var(--accent); stroke-width: 5; }
+.ring-edge { fill: none; stroke: var(--accent); stroke-width: 1.6; opacity: .51; }
+.ring-disc { stroke: var(--border); stroke-width: 1; }
+.disc-stop-a { stop-color: var(--accent); stop-opacity: .275; }
+.disc-stop-b { stop-color: var(--card); }
+.disc-stop-c { stop-color: var(--accent); stop-opacity: .18; }
+.ring-glyph { fill: none; stroke: var(--accent); stroke-width: 4.6; stroke-linecap: round; }
+.ring-label-svg { fill: var(--accent); font-size: 14.5px; font-weight: 700; }
+.ring-label-svg.ls { letter-spacing: .08em; }
+.ring-glow, .ring-band, .ring-core, .ring-edge, .ring-arc, .ring-glyph, .ring-wave {
+  transition: stroke .45s cubic-bezier(.42,0,.58,1), stroke-width .45s cubic-bezier(.42,0,.58,1),
+    opacity .45s cubic-bezier(.42,0,.58,1); }
+/* Failed ring: Android draws the same geometry at a fixed 248dp
+   with STATE_RED (#EF7D7D dark / #D64545 light — var(--red) here).
+   The Windows ring scales to ~475px, so the full-strength band
+   (26 units @ .373) and glow (38 @ .118) become a ~50px muddy
+   pink slab. In the error state only, thin the band/glow and drop
+   their alpha so the perceived weight matches Android's 248dp
+   rendering; the bright core and edge lines stay the definition. */
+.ring-error .ring-glow { stroke-width: 20; opacity: .06; }
+.ring-error .ring-band { stroke-width: 13; opacity: .2; }
+.ring-error .ring-core { stroke-width: 3.6; }
+.ring-error .ring-edge { opacity: .38; }
+.ring-error .disc-stop-a { stop-opacity: .14; }
+.ring-error .disc-stop-c { stop-opacity: .09; }
+.ring-label-svg { transition: fill .45s cubic-bezier(.42,0,.58,1); }
+.disc-stop-a, .disc-stop-c { transition: stop-color .45s cubic-bezier(.42,0,.58,1); }
+/* Chase arc: transform-only rotation on the compositor, 1100 ms/rev
+   linear. Always mounted; .spinning only toggles opacity/play-state
+   (no fade — Android shows/hides it with the mode), so the phase
+   never resets between Finding/Smart/Connecting substates and it
+   stops on Connected/Failed/Idle (manual cancel -> idle blue). */
+.ring-arc-svg { opacity: 0; will-change: transform, opacity;
+  animation: ring-spin 1.1s linear infinite; animation-play-state: paused; pointer-events: none; }
+.ring-arc-svg.spinning { opacity: 1; animation-play-state: running; }
+@keyframes ring-spin { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
+.ring-arc { fill: none; stroke: var(--accent); stroke-width: 8; stroke-linecap: round; }
+.ring-arc-tip { fill: none; stroke: #fff; stroke-width: 8; stroke-linecap: round; }
+/* Sonar (connecting, 1400 ms) / pulse (connected, 2600 ms, fainter)
+   wave expanding from the outer edge line; scale+opacity only.
+   The layer remounts only on a real mode change (phase from 0,
+   like Android); substates and stats polls never touch it. */
+.ring-wave-svg { overflow: visible; opacity: 0; pointer-events: none; will-change: transform, opacity; }
+.ring-wave { fill: none; stroke: var(--accent); stroke-width: 1.6; }
+.ring-wave-svg.sonar { animation: ring-sonar 1.4s linear infinite; }
+.ring-wave-svg.pulse { animation: ring-pulse 2.6s linear infinite; }
+@keyframes ring-sonar {
+  from { transform: scale(.96); opacity: .5; }
+  to { transform: scale(1.14); opacity: 0; } }
+@keyframes ring-pulse {
+  from { transform: scale(.98); opacity: .28; }
+  to { transform: scale(1.10); opacity: 0; } }
+/* Click target = the disc (r74/248 => inset 20.2%). */
+.ring-btn { position: absolute; inset: 20.2%; border-radius: 50%; border: none; background: transparent; }
+.ring-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Hero entrance (Android page/row entrance: alpha + 14dp rise,
+   240 ms decelerate, 35 ms stagger step). Transform/opacity only;
+   replays on returning home like Android's 230 ms tab crossfade. */
+.home-cards { animation: hero-in .24s cubic-bezier(0,0,.58,1) both; }
+.home-connect { animation: hero-in .24s cubic-bezier(0,0,.58,1) .035s both; }
+@keyframes hero-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); } }
+/* Cold-start splash (Android maybeShowSplash): logo 680 ms
+   decelerate(1.6) from alpha0/scale.84/+14dp, halo 760 ms to
+   alpha.9/scale1.18, wordmark delay 180 + 520 ms, overlay fade
+   340 ms starting at 780 ms. Never consumes input. */
+.splash { position: fixed; inset: 0; z-index: 100; background: var(--bg);
+  display: grid; place-items: center; pointer-events: none;
+  animation: splash-out .34s cubic-bezier(0,0,.58,1) .78s forwards; }
+.splash-halo { position: absolute; left: 50%; top: 50%; margin: -95px 0 0 -95px;
+  width: 190px; height: 190px; border-radius: 50%;
+  background: var(--neon-glow); opacity: 0;
+  animation: splash-halo .76s cubic-bezier(0,0,.58,1) forwards; }
+.splash-logo { width: 96px; height: 96px; border-radius: 25px; opacity: 0;
+  animation: splash-logo .68s cubic-bezier(.1,.6,.3,1) forwards; }
+.splash-word { position: absolute; left: 0; right: 0; top: calc(50% + 124px); text-align: center; font-size: 17px; font-weight: 700;
+  letter-spacing: .32em; color: var(--neon); opacity: 0;
+  animation: splash-word .52s cubic-bezier(0,0,.58,1) .18s forwards; }
+@keyframes splash-logo {
+  from { opacity: 0; transform: translateY(14px) scale(.84); }
+  to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes splash-halo {
+  from { opacity: 0; transform: scale(1); }
+  to { opacity: .9; transform: scale(1.18); } }
+@keyframes splash-word {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); } }
+@keyframes splash-out { to { opacity: 0; visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .home-cards, .home-connect, .splash, .splash-halo, .splash-logo, .splash-word,
+  .ring-wave-svg.sonar, .ring-wave-svg.pulse { animation: none; }
+  .splash { display: none; }
+}
+.status-row { display: flex; align-items: baseline; gap: 14px; margin-top: clamp(2px, 1vh, 12px); }
+.status { font-size: clamp(21px, 4.4vh, 48px); font-weight: 800; white-space: nowrap;
+  transition: color .45s cubic-bezier(.42,0,.58,1); }
+.status.connected { color: var(--green); } .status.failed { color: var(--red); }
+.status.connecting, .status.paused { color: var(--neon); }
+.session { font-size: clamp(17px, 3.6vh, 40px); font-weight: 700;
+  transition: color .45s cubic-bezier(.42,0,.58,1); }
+.status-sub { color: var(--secondary); font-size: clamp(12.5px, 2.4vh, 26px);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notice { color: var(--red); max-width: 600px; text-align: center; word-break: break-word; }
+.notice.ok { color: var(--green); }
+/* Home notices float over the frame; they never push layout/scroll. */
+.notice.toast { position: absolute; bottom: clamp(8px, 2vh, 22px); left: 50%;
+  transform: translateX(-50%); z-index: 20; width: max-content; max-width: min(880px, 92vw);
+  max-height: 22vh; overflow-y: auto; padding: 10px 18px; border-radius: 14px;
+  background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.notice.helper-banner { position: fixed; top: clamp(60px, 9.5vh, 100px); left: 50%;
+  transform: translateX(-50%); z-index: 35; width: max-content; max-width: min(880px, 94vw);
+  padding: 12px 18px; border-radius: 16px; background: var(--card);
+  border: 1px solid var(--warning); }
+.selected-line { display: flex; align-items: center; gap: clamp(6px, 1vw, 14px); width: 100%;
+  padding: clamp(4px, 1vh, 10px) 8px; background: transparent; border: none;
+  border-radius: 12px; text-align: start; font-size: clamp(14px, 2.7vh, 30px); }
+.selected-line:hover { background: var(--card-pressed); }
+.selected-line .dot { font-size: .55em; transition: color .45s cubic-bezier(.42,0,.58,1); }
+.selected-line .sel-label { color: var(--secondary); white-space: nowrap; }
+.selected-line .sel-sep { color: var(--muted); }
+.selected-line .name { flex: 1; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: color .45s cubic-bezier(.42,0,.58,1); }
+.selected-line .sel-chevron { color: var(--muted); font-size: 1.25em; }
+.conn-controls { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; justify-content: center; }
+
+.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(10px, 1.4vw, 22px); width: 100%; }
+.stat-card { display: flex; align-items: center; gap: clamp(10px, 1.4vw, 24px);
+  padding: clamp(12px, 2.6vh, 30px) clamp(14px, 1.8vw, 32px);
+  background: var(--card); border: 1px solid var(--green); border-radius: clamp(14px, 2.4vh, 26px); box-shadow: var(--shadow); min-width: 0; }
+.stat-card .disc { flex: 0 0 auto; width: clamp(40px, 7.4vh, 80px); height: clamp(40px, 7.4vh, 80px);
+  border-radius: 50%; background: rgba(52,209,123,.14); border: 1px solid var(--green);
+  color: var(--green); display: grid; place-items: center; font-size: clamp(19px, 3.4vh, 36px); }
+.stat-card label, .info-card label { display: block; color: var(--muted);
+  font-size: clamp(10.5px, 2vh, 22px); letter-spacing: .1em; text-transform: uppercase; font-weight: 700; }
+.stat-card label { color: var(--green); text-transform: none; letter-spacing: 0;
+  font-size: clamp(13px, 2.5vh, 27px); }
+.stat-card > div { min-width: 0; overflow: hidden; }
+.stat-card strong { display: block; font-size: clamp(19px, 4vh, 44px);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-card .speed { color: var(--secondary); font-size: clamp(12px, 2.3vh, 25px); }
+.info-card { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; width: 100%;
+  padding: clamp(12px, 3vh, 34px) clamp(6px, 1vw, 16px);
+  background: var(--card); border: 1px solid var(--border);
+  transition: border-color .45s cubic-bezier(.42,0,.58,1);
+  border-radius: clamp(14px, 2.4vh, 26px); text-align: center; box-shadow: var(--shadow); }
+.info-col { position: relative; display: flex; flex-direction: column; align-items: center; gap: clamp(2px, .7vh, 8px);
+  padding: 2px clamp(4px, .8vw, 12px); background: transparent; border: none; border-radius: 0;
+  font: inherit; color: inherit; min-width: 0; }
+/* Column divider exactly like Android: a separate 1dp line with
+   4dp vertical margins — NOT a border on the column itself. A
+   border + the toggle button's radius/focus outline produced the
+   stray inner rounded border around the SMART column. */
+.info-col + .info-col::before { content: ""; position: absolute; inset-inline-start: 0;
+  top: 4px; bottom: 4px; width: 1px; background: var(--border); }
+.info-icon { color: var(--neon); line-height: 1; display: grid; place-items: center; }
+.info-icon .glyph-svg { width: clamp(19px, 3.2vh, 34px); height: clamp(19px, 3.2vh, 34px); }
+.info-card label { color: var(--muted); }
+.info-card strong { font-size: clamp(15px, 3.3vh, 36px); line-height: 1.25;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.info-sub { color: var(--secondary); font-size: clamp(12px, 2.2vh, 24px); line-height: 1.3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+/* Clickable columns (SMART / PING / LOG) are styled identically to
+   the static ones: no border, no radius, no default button outline
+   — only a flat hover wash and an inset focus ring. */
+button.info-toggle { cursor: pointer; border: none; border-radius: 0; outline: none;
+  appearance: none; -webkit-appearance: none; }
+button.info-toggle:hover { background: var(--card-pressed); }
+button.info-toggle:focus-visible { box-shadow: inset 0 0 0 2px var(--neon); }
+/* COUNTRY value: bundled flag image + name (Android flag+country).
+   Only the name may ellipsize; the flag never shrinks. */
+.country-value { display: flex; align-items: center; justify-content: center;
+  gap: .35em; max-width: 100%; }
+.country-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flag-icon { flex: 0 0 auto; display: inline-block; width: 1.28em; height: .96em;
+  border-radius: .12em; vertical-align: -.12em; margin-inline: .06em;
+  background-repeat: no-repeat; box-shadow: 0 0 0 1px rgba(127,127,127,.25); }
+/* IPv6 under COUNTRY: smaller, wraps cleanly at colons (<wbr> in
+   App.tsx), full address always readable — never ellipsis-cut. */
+.info-sub.ip-v6 { font-size: clamp(10.5px, 1.85vh, 20px); white-space: normal;
+  overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
+  line-height: 1.35; max-width: 100%; }
+@keyframes ping-pulse { 0% { opacity: 1; } 40% { opacity: .3; } 100% { opacity: 1; } }
+.pulse-once { animation: ping-pulse .32s ease; }
+
+/* bottom nav (home only; hidden on profiles/sub-screens):
+   ONLY the 3 protocols, Android icon above each name, active pill.
+   Settings lives in the top-left drawer, never here. */
+.bottom-nav { flex: 0 0 auto; z-index: 30; display: flex; background: var(--bg);
+  border-top: 1px solid var(--border); height: clamp(66px, 11.5vh, 124px); }
+.nav-item { flex: 1; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: clamp(1px, .6vh, 7px); padding: 4px 0 6px;
+  border: none; background: transparent; color: var(--secondary); }
+.nav-item:hover { background: var(--card-pressed); }
+.nav-indicator { width: clamp(28px, 3.6vw, 56px); height: clamp(3px, .55vh, 6px);
+  border-radius: 999px; visibility: hidden; }
+.nav-item.active .nav-indicator { visibility: visible; }
+.nav-glyph { line-height: 1; color: var(--muted); display: grid; place-items: center; }
+.nav-glyph .glyph-svg { width: clamp(21px, 4.2vh, 46px); height: clamp(21px, 4.2vh, 46px); }
+.nav-item.active .nav-glyph { color: inherit; }
+.nav-label { font-size: clamp(13.5px, 2.8vh, 30px); font-weight: 700; }
+.nav-item.active .nav-label { text-shadow: 0 0 14px currentColor; }
+
+/* config list */
+.list-header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.list-header h3 { margin: 0; font-size: 20px; }
+.list-header .spacer { flex: 1; }
+.count-pill { padding: 2px 9px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--neon); font-size: 12px; font-weight: 700; }
+.outline.small { padding: 7px 14px; border-radius: 14px; font-size: 13px; }
+.outline.small.dots { padding: 7px 12px; font-size: 16px; line-height: 1; }
+.list-tools { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
+.list-tools input[type="search"] { flex: 1; min-width: 140px; }
+.sort-chip { border-radius: 999px; padding: 7px 12px; font-size: 12.5px; font-weight: 700; color: var(--secondary); }
+.chips-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.chips { display: flex; gap: 8px; overflow-x: auto; flex: 1; padding-bottom: 2px; scrollbar-width: none; }
+.chips::-webkit-scrollbar { display: none; }
+.refresh-btn { width: 40px; height: 34px; flex: 0 0 40px; border-radius: 12px; border: 1px solid var(--border); background: var(--card); color: var(--neon); font-size: 18px; }
+.sub-note { color: var(--muted); font-size: 11.5px; margin: 4px 0 0; }
+.sub-note.inline { margin: 0; font-size: 12px; }
+.chip-sub { display: inline-flex; align-items: center; padding: 0 4px 0 12px; gap: 2px; white-space: nowrap; }
+[dir="rtl"] .chip-sub { padding: 0 12px 0 4px; }
+.chip-name { border: none; background: transparent; color: inherit; font: inherit; font-weight: 700; padding: 7px 2px; }
+.chip-dots { border: none; background: transparent; color: inherit; font-weight: 700; padding: 7px 6px; }
+.chip-add { color: var(--neon); font-weight: 700; white-space: nowrap; }
+.auto-row { display: flex; align-items: center; gap: 12px; width: 100%; text-align: start; padding: 12px 16px; margin-bottom: 10px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; }
+.auto-icon { color: var(--neon); font-size: 20px; }
+.auto-texts { flex: 1; display: flex; flex-direction: column; }
+.auto-texts strong { font-size: 15px; }
+.auto-texts small { color: var(--muted); font-size: 11.5px; }
+.auto-value { font-size: 12.5px; font-weight: 700; }
+.chip { padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); font-size: 12.5px; font-weight: 700; color: var(--secondary); white-space: nowrap; }
+.chip.active { border-color: var(--neon); background: var(--neon-tint); color: var(--neon); font-weight: 700; }
+.primary { padding: 11px 24px; border: none; border-radius: 14px; background: var(--neon); color: var(--on-neon); font-weight: 700; }
+.outline { padding: 10px 20px; border-radius: 14px; border: 1px solid var(--neon); background: var(--card); color: var(--neon); font-weight: 700; }
+.danger { padding: 11px 24px; border-radius: 14px; border: 1px solid var(--red); background: var(--card); color: var(--red); font-weight: 700; }
+.ghost { background: transparent; border: none; color: var(--secondary); padding: 6px 8px; }
+.config { display: flex; align-items: center; gap: 12px; cursor: pointer; width: 100%; text-align: start; padding: 12px 14px; margin-bottom: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow); }
+.config.selected { border: 2px solid var(--neon); background: var(--neon-tint); padding: 11px 13px; }
+.proto-icon { width: 44px; height: 44px; flex: 0 0 44px; border-radius: 12px; display: grid; place-items: center; font-weight: 800; font-size: 14px; border: 1px solid; }
+.config-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.config-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.config-main small { color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { padding: 3px 10px; border-radius: 999px; background: var(--neon-glow); border: 1px solid var(--neon); color: var(--neon); font-size: 12px; font-weight: 700; }
+.ping { min-width: 74px; text-align: center; color: var(--secondary); }
+.pdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-inline-end: 6px; background: var(--idle-dot); }
+.config-meta { color: var(--muted); font-size: 11.5px; margin-top: 3px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.config-country { display: inline-flex; align-items: center; gap: 5px; color: var(--secondary); font-weight: 600; }
+.config-actions { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.selected-mark { color: var(--neon); font-size: 10.5px; font-weight: 700; }
+.empty-logo { width: 76px; height: 76px; border-radius: 18px; }
+.empty { text-align: center; color: var(--secondary); padding: 34px 16px; background: var(--card); border: 1px dashed var(--border); border-radius: 16px; }
+.empty h3 { color: var(--text); margin: 0 0 6px; }
+
+/* sheets / modals */
+.sheet-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 60; display: grid; place-items: end center; }
+.sheet { width: min(560px, 100vw); max-height: 88vh; overflow-y: auto; background: var(--card); border: 1px solid var(--border); border-radius: 22px 22px 0 0; padding: 20px; }
+.sheet h2 { margin: 0 0 14px; font-size: 19px; }
+.sheet-handle { width: 38px; height: 4px; border-radius: 999px; background: var(--border); margin: 0 auto 12px; }
+.sheet.dialog { border-radius: 22px; margin-bottom: 24px; }
+.sheet-option { display: flex; align-items: center; gap: 13px; width: 100%; text-align: start; padding: 9px 6px; margin-bottom: 2px; background: transparent; border: none; border-radius: 14px; }
+.sheet-option:hover { background: var(--card-pressed); }
+.sheet-disc { width: 44px; height: 44px; flex: 0 0 44px; display: grid; place-items: center; border-radius: 12px; background: var(--neon-tint); border: 1px solid var(--neon); color: var(--neon); font-size: 19px; }
+.sheet-texts { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sheet-texts strong { font-size: 14.5px; }
+.sheet-option small { color: var(--muted); font-size: 12px; }
+.sheet-chevron { color: var(--muted); font-size: 18px; }
+.menu-dialog h2 { font-size: 17px; }
+.menu-item { display: block; width: 100%; text-align: start; padding: 13px 10px; border: none; background: transparent; border-radius: 12px; font-size: 15px; }
+.menu-item:hover { background: var(--card-pressed); }
+.menu-item.danger-text { color: var(--red); }
+.sheet textarea, .sheet input { width: 100%; margin-bottom: 10px; }
+.row-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+
+/* settings / detail */
+.page-head { display: flex; align-items: center; gap: 12px; margin: 8px 0 16px; }
+.page-head h2 { margin: 0; font-size: 21px; flex: 1; }
+.section-label { color: var(--muted); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; font-weight: 700; margin: 20px 2px 8px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 6px 16px; box-shadow: var(--shadow); }
+.setting-row { display: flex; align-items: center; gap: 12px; padding: 13px 0; border-bottom: 1px solid var(--border); width: 100%; text-align: start; background: none; border-top: none; border-inline: none; }
+.setting-row:last-child { border-bottom: none; }
+.setting-row .grow { flex: 1; min-width: 0; }
+.setting-row small { display: block; color: var(--secondary); margin-top: 2px; }
+.setting-row .val { color: var(--secondary); text-align: end; min-width: 0; }
+.hint { color: var(--secondary); font-size: 13px; }
+.toggle { width: 48px; height: 27px; flex: 0 0 48px; border-radius: 999px; position: relative; border: 1px solid var(--border); background: var(--card-pressed); }
+.toggle span { position: absolute; top: 2px; inset-inline-start: 3px; width: 21px; height: 21px; border-radius: 50%; background: var(--muted); transition: transform .2s, background .2s; }
+.toggle.on { background: var(--neon-glow); border-color: var(--neon); }
+.toggle.on span { transform: translateX(20px); background: var(--neon); }
+[dir="rtl"] .toggle.on span { transform: translateX(-20px); }
+.kv { display: flex; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--border); align-items: center; }
+.kv:last-child { border-bottom: none; }
+.kv .k { color: var(--secondary); min-width: 130px; }
+.kv .v { flex: 1; word-break: break-all; }
+.inline-form { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.inline-form input { flex: 1; min-width: 150px; }
+.radio-row { display: flex; gap: 10px; align-items: center; padding: 10px 0; cursor: pointer; }
+.radio-row input { accent-color: var(--neon); width: 18px; height: 18px; }
+.detail-title { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.detail-title strong { font-size: 19px; }
+.detail-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; }
+.detail-actions > button, .detail-actions .row-actions > button { width: 100%; height: 50px; }
+.detail-actions .row-actions { margin-top: 0; }
+.scanner-card { padding: 12px 14px 14px; }
+.scanner-card .primary { width: 100%; height: 50px; margin-top: 12px; }
+.qr-box { display: grid; place-items: center; padding: 16px; background: #fff; border-radius: 16px; margin: 12px 0; }
+.about-body { white-space: pre-wrap; line-height: 1.7; color: var(--secondary); }
+.chart { display: flex; align-items: end; gap: 4px; height: 170px; padding: 14px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; }
+.chart .bar-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: end; height: 100%; gap: 4px; min-width: 0; }
+.chart .bar { width: min(26px, 80%); border-radius: 5px 5px 0 0; background: linear-gradient(180deg, var(--neon-soft), var(--neon)); min-height: 2px; }
+.chart .bar.up { background: linear-gradient(180deg, var(--green), var(--turq)); }
+.chart small { color: var(--muted); font-size: 10px; writing-mode: vertical-rl; max-height: 52px; overflow: hidden; }
+.legend { display: flex; gap: 18px; color: var(--secondary); font-size: 13px; margin-top: 8px; }
+@media (max-width: 560px) {
+  .kv .k { min-width: 96px; }
+  .main { padding-inline: 14px; }
+  .main.home-main { padding: 0; }
+}
+
+.brand-logo{width:40px;height:40px;border-radius:10px;vertical-align:middle;margin-inline-end:10px}
+.title-logo{width:26px;height:26px;border-radius:7px;vertical-align:middle;margin-inline-end:8px}
+
+/* Android scanner pages (WG / MASQUE endpoints / MASQUE SNI) */
+.scan-head { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 8px; font-size: 13.5px; }
+.scan-note { color: var(--warning, #f59e0b); font-size: 11.5px; line-height: 1.6; }
+.scan-radios { display: flex; gap: 22px; padding: 6px 2px 2px; }
+.scan-radios label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.scan-input { width: 100%; box-sizing: border-box; margin: 4px 0 10px; padding: 11px 13px;
+  border-radius: 12px; border: 1px solid var(--border); background: var(--card);
+  color: inherit; font: inherit; font-size: 13px; resize: vertical; }
+.scan-main-btn { width: 100%; height: 52px; margin: 10px 0 4px; }
+.scanner-card .primary + .primary { margin-top: 10px; }
+.scan-status { margin: 8px 0 2px; }
+.scan-progress { height: 6px; border-radius: 3px; background: var(--border);
+  overflow: hidden; margin: 8px 0 4px; }
+.scan-progress > div { height: 100%; background: var(--neon); border-radius: 3px;
+  transition: width .25s ease; }
+.scan-counter { color: var(--neon); margin: 2px 0; }
+.scan-results { margin-top: 10px; }
+.scan-row { text-align: start; font: inherit; color: inherit; }
+.scan-row strong { font-family: ui-monospace, Consolas, monospace; font-size: 14px; }
+.scan-tag { color: var(--neon); }
