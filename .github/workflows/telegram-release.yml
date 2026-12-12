@@ -1,0 +1,39 @@
+name: Post release to Telegram
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  telegram:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send release message to Telegram channel
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          text = (
+              f"🚀 <b>{os.environ['RELEASE_NAME']}</b>\n\n"
+              f"{os.environ.get('RELEASE_BODY', '').strip()}\n\n"
+              f"⬇️ <a href=\"{os.environ['RELEASE_URL']}\">Download from GitHub</a>"
+          )[:4000]
+          payload = json.dumps({
+              "chat_id": "@the6ixbiprojects",
+              "text": text,
+              "parse_mode": "HTML",
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(resp.status, resp.read().decode()[:200])
+          PY
