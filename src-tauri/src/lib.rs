@@ -5559,6 +5559,33 @@ async fn check_update() -> Result<UpdateInfoDto, String> {
     })
 }
 
+/// Open an https URL in the default browser. window.open is a
+/// no-op inside the Tauri webview, so update downloads and
+/// support links must go through here. Restricted to https
+/// github.com / t.me to avoid an arbitrary-command surface.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let ok = url.starts_with("https://github.com/")
+        || url.starts_with("https://t.me/");
+    if !ok {
+        return Err("url not allowed".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &url;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageDayDto {
@@ -6193,6 +6220,7 @@ fn run_inner() {
             cleanup_duplicates,
             cleanup_broken,
             check_update,
+            open_url,
             usage_stats,
             pause_connection,
             resume_connection,
