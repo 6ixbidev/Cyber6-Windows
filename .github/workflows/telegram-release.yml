@@ -158,13 +158,5 @@ jobs:
             i=$((i+1))
           done <<< "$ASSETS"
           MEDIA="$MEDIA]"
-          RESP=$(curl -f --form-string chat_id=@the6ixbiprojects --form-string media="$MEDIA" "${ARGS[@]}" \
-            "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup")
-          echo "$RESP" | head -c 500
-          IDS=$(echo "$RESP" | python3 -c "import json,sys; print(' '.join(str(m['message_id']) for m in json.load(sys.stdin)['result']))")
-          set -- $IDS
-          FIRST=$1; LAST=${!#}
-          curl -s --form-string chat_id=@the6ixbiprojects --form-string message_id=$FIRST --form-string caption= \
-            "http://localhost:8081/bot$BOT_TOKEN/editMessageCaption" | head -c 300; echo
-          curl -f --form-string chat_id=@the6ixbiprojects --form-string message_id=$LAST --form-string caption="Cyber6 $TAG For $PLATFORM" \
-            "http://localhost:8081/bot$BOT_TOKEN/editMessageCaption" | head -c 300; echo
+          curl -f --form-string chat_id=@the6ixbiprojects --form-string media="$MEDIA" "${ARGS[@]}" \
+            "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"
