@@ -71,41 +71,47 @@ jobs:
           en = bullets(os.environ.get("RELEASE_BODY", ""))
           fa = bullets(os.environ.get("RELEASE_BODY_FA", "")) or en
 
-          def caption(lang):
-              if lang == "en":
-                  lines = [f"<b>{html.escape(title)}</b>", "", "What's new:"]
-                  lines += [html.escape(b) for b in en]
-                  lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
-                            f'<a href="{universal}">Download Universal</a>',
-                            f'<a href="https://github.com/{repo}">GitHub Project</a>',
-                            '<a href="https://github.com/6ixbidev">GitHub 6ixbidev</a>',
-                            ]
-              else:
-                  lines = [f"<b>{html.escape(title)}</b>", "", "تغییرات این نسخه:"]
-                  lines += [html.escape(b) for b in fa]
-                  lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱",
-                            f'<a href="{universal}">دانلود نسخه Universal</a>',
-                            f'<a href="https://github.com/{repo}">گیت‌هاب پروژه</a>',
-                            '<a href="https://github.com/6ixbidev">گیت‌هاب 6ixbidev</a>',
-                            ]
-              return "\n".join(lines)[:1024]
+          fa_lines = []
+          in_fa = False
+          for line in (os.environ.get("RELEASE_BODY", "")).splitlines():
+              if "تغییرات" in line:
+                  in_fa = True
+                  continue
+              if in_fa and line.strip().startswith("- "):
+                  fa_lines.append("• " + line.strip()[2:].strip())
+          if fa_lines:
+              fa = fa_lines
 
+          lines = [f"<b>{html.escape(title)}</b>", "", "What's new:"]
+          lines += [html.escape(b) for b in en]
+          lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
+                    f'<a href="{universal}">Download Universal</a>',
+                    f'<a href="https://github.com/{repo}">GitHub Project</a>',
+                    '<a href="https://github.com/6ixbidev">GitHub 6ixbidev</a>',
+                    "", "تغییرات این نسخه:"]
+          lines += [html.escape(b) for b in fa]
+          lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱",
+                    f'<a href="{universal}">دانلود نسخه Universal</a>',
+                    f'<a href="https://github.com/{repo}">گیت‌هاب پروژه</a>',
+                    '<a href="https://github.com/6ixbidev">گیت‌هاب 6ixbidev</a>',
+                    "", f"#Cyber6 #{platform}"]
+          caption = "\n".join(lines)
+          if len(caption) > 1024:
+              caption = caption[:1024].rsplit("\n", 1)[0]
           photo = f"https://raw.githubusercontent.com/{repo}/main/.github/cyber6-logo.png"
-          for lang in ("en", "fa"):
-              payload = json.dumps({
-                  "chat_id": "@the6ixbiprojects",
-                  "photo": photo,
-                  "caption": caption(lang),
-                  "parse_mode": "HTML",
-              }).encode()
-              req = urllib.request.Request(
-                  f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendPhoto",
-                  data=payload,
-                  headers={"Content-Type": "application/json"},
-              )
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  print(lang, resp.status)
-          PY
+          payload = json.dumps({
+              "chat_id": "@the6ixbiprojects",
+              "photo": photo,
+              "caption": caption,
+              "parse_mode": "HTML",
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendPhoto",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              print(resp.status)
       - name: Send release files via local Bot API server
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -138,7 +144,7 @@ jobs:
           i=0; MEDIA='['; ARGS=()
           while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
-            if [ $i -eq 0 ]; then
+            if [ $i -eq $((COUNT-1)) ]; then
               MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
             else
               MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
