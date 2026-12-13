@@ -84,12 +84,16 @@ jobs:
 
           lines = [f"<b>{html.escape(title)}</b>", "", "What's new:"]
           lines += [html.escape(b) for b in en]
+          if platform == "Android":
+              lines += ["", "⚠️ If Play Protect blocks install: More details ← Install anyway"]
           lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
                     f'<a href="{universal}">Download Universal</a>',
                     f'<a href="https://github.com/{repo}">GitHub Project</a>',
                     '<a href="https://github.com/6ixbidev">GitHub 6ixbidev</a>',
                     "", "تغییرات این نسخه:"]
           lines += [html.escape(b) for b in fa]
+          if platform == "Android":
+              lines += ["", "⚠️ اگه Play Protect جلوی نصب رو گرفت: More details ← Install anyway"]
           lines += ["", f"#Cyber6 #{platform}"]
           caption = "\n".join(lines)
           if len(caption) > 1024:
