@@ -143,8 +143,8 @@ jobs:
           i=0; MEDIA='['; ARGS=()
           while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
-            if [ $i -eq $((COUNT-1)) ]; then
-              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
+            if [ $i -eq 0 ]; then
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             else
               MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             fi
@@ -154,3 +154,5 @@ jobs:
           MEDIA="$MEDIA]"
           curl -f --form-string chat_id=@the6ixbiprojects --form-string media="$MEDIA" "${ARGS[@]}" \
             "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"
+          curl -f --form-string chat_id=@the6ixbiprojects --form-string text="Cyber6 $TAG For $PLATFORM" \
+            "http://localhost:8081/bot$BOT_TOKEN/sendMessage"
