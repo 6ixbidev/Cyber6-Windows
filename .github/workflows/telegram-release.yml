@@ -150,7 +150,7 @@ jobs:
           while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
             if [ $i -eq 0 ]; then
-              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             else
               MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             fi
