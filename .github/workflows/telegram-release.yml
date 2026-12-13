@@ -94,7 +94,7 @@ jobs:
           lines += ["",
                     f'<a href="{universal}">Download Universal | دانلود نسخه Universal</a>',
                     f'<a href="https://github.com/{repo}">GitHub Project | گیت‌هاب پروژه</a>',
-                    '<a href="https://github.com/6ixbidev">GitHub 6ixbidev | گیت‌هاب 6ixbidev</a>',
+                    '<a href="https://github.com/6ixbidev">GitHub &#x2066;6ixbidev&#x2069; | گیت‌هاب &#x2066;6ixbidev&#x2069;</a>',
                     "", f"#Cyber6 #{platform}"]
           caption = "\n".join(lines)
           if len(caption) > 1024:
