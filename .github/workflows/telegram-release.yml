@@ -28,6 +28,10 @@ on:
         required: false
         type: boolean
         default: false
+      post_only:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   telegram:
@@ -113,6 +117,7 @@ jobs:
           with urllib.request.urlopen(req, timeout=30) as resp:
               print(resp.status)
       - name: Send release files via local Bot API server
+        if: ${{ !inputs.post_only }}
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
