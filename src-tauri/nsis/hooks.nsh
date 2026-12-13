@@ -19,6 +19,24 @@
 
 !include "LogicLib.nsh"
 
+; Append one line to $INSTDIR\install.log (best-effort; never fails
+; the install). Exact stage + exit codes land here so a failure can
+; be diagnosed from the log instead of guessed from a screenshot.
+; $R0 = message. Clobbers nothing else.
+Function Cyber6Log
+  Push $0
+  Push $1
+  CreateDirectory "$INSTDIR"
+  ClearErrors
+  FileOpen $1 "$INSTDIR\install.log" a
+  ${IfNot} ${Errors}
+    FileWrite $1 "$R0$\r$\n"
+    FileClose $1
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; ---------------------------------------------------------------------------
 ; Helper functions, defined twice: plain for the installer, un.-prefixed
 ; for the uninstaller (NSIS requires the prefix for uninstall code).
@@ -165,7 +183,8 @@ Function Cyber6CloseForUpgrade
   ; "Error opening file for writing: ...\binaries\geoip.dat" when the
   ; service stop left a core behind. Generic core names are never
   ; killed by name alone, so another client's xray.exe is untouched.
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = \"$INSTDIR\\\"; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
+  System::Call 'kernel32::SetEnvironmentVariable(t "CYBER6_INSTDIR", t "$INSTDIR")'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = $$env:CYBER6_INSTDIR; if (-not $$dir.EndsWith([char]92)) { $$dir += [char]92 }; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
   Pop $0
   ; Wait (up to ~15 s) until every file we are about to overwrite can
   ; be opened for writing; re-kill stragglers each round.
@@ -206,7 +225,8 @@ Function Cyber6CloseForUpgrade
       DetailPrint "WARNING: Cyber6 files still locked after 15 seconds; continuing anyway."
       Goto cyber6_unlock_done
     ${EndIf}
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = \"$INSTDIR\\\"; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
+    System::Call 'kernel32::SetEnvironmentVariable(t "CYBER6_INSTDIR", t "$INSTDIR")'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = $$env:CYBER6_INSTDIR; if (-not $$dir.EndsWith([char]92)) { $$dir += [char]92 }; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
     Pop $0
     Sleep 500
     Goto cyber6_unlock_wait
@@ -218,66 +238,141 @@ Function Cyber6CloseForUpgrade
   Pop $0
 FunctionEnd
 
+; Remove/rename any pre-existing copy of a file we are about to
+; extract. A leftover from a failed first install (or an uninstall
+; that could not delete it) may be read-only or still locked, which
+; makes NSIS fail with "Error opening file for writing" even on a
+; first install with AV off and admin rights. Clearing attributes +
+; deleting, and renaming locked files aside (delete on reboot),
+; guarantees the extract target path is free.
+!macro Cyber6ClearStale RELPATH
+  ${If} ${FileExists} "$INSTDIR\${RELPATH}"
+    SetFileAttributes "$INSTDIR\${RELPATH}" NORMAL
+    ClearErrors
+    Delete "$INSTDIR\${RELPATH}"
+    ${If} ${FileExists} "$INSTDIR\${RELPATH}"
+      Delete "$INSTDIR\${RELPATH}.cyber6-old"
+      Rename /REBOOTOK "$INSTDIR\${RELPATH}" "$INSTDIR\${RELPATH}.cyber6-old"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Function Cyber6ClearStaleFiles
+  CreateDirectory "$INSTDIR\binaries"
+  CreateDirectory "$INSTDIR\licenses"
+  !insertmacro Cyber6ClearStale "Cyber6.exe"
+  !insertmacro Cyber6ClearStale "WebView2Loader.dll"
+  !insertmacro Cyber6ClearStale "binaries\geoip.dat"
+  !insertmacro Cyber6ClearStale "binaries\geosite.dat"
+  !insertmacro Cyber6ClearStale "binaries\xray.exe"
+  !insertmacro Cyber6ClearStale "binaries\sing-box.exe"
+  !insertmacro Cyber6ClearStale "binaries\usque.exe"
+  !insertmacro Cyber6ClearStale "binaries\hev-socks5-tunnel.exe"
+  !insertmacro Cyber6ClearStale "binaries\wintun.dll"
+  !insertmacro Cyber6ClearStale "binaries\libcronet.dll"
+FunctionEnd
+
 !macro NSIS_HOOK_PREINSTALL
+  StrCpy $R0 "preinstall: $INSTDIR"
+  Call Cyber6Log
   Call Cyber6StopService
   Call Cyber6CloseForUpgrade
+  Call Cyber6ClearStaleFiles
+!macroend
+
+!macro Cyber6Require RELPATH
+  ${IfNot} ${FileExists} "$INSTDIR\${RELPATH}"
+    StrCpy $R0 "postinstall FAILED: missing $INSTDIR\${RELPATH}"
+    Call Cyber6Log
+    MessageBox MB_ICONSTOP|MB_OK "Cyber6 install is incomplete: ${RELPATH} is missing from $INSTDIR.$\n$\nThis is usually antivirus quarantine or a full disk. Allow Cyber6 in your antivirus, free some disk space, then run this installer again. Details: $INSTDIR\install.log" /SD IDOK
+    Abort
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; --- Shortcuts (all users; per-machine install) -------------------------
-  ; Created explicitly so they exist regardless of template options.
-  ; Same names the Tauri template uses, so this is idempotent.
+  StrCpy $R0 "postinstall: verifying payload in $INSTDIR"
+  Call Cyber6Log
+  ; --- Self-check: every payload file must be present -------------
+  ; Catches AV quarantine / disk-full / partial extract with the
+  ; exact missing file named, instead of a broken first launch.
+  !insertmacro Cyber6Require "Cyber6.exe"
+  !insertmacro Cyber6Require "WebView2Loader.dll"
+  !insertmacro Cyber6Require "binaries\xray.exe"
+  !insertmacro Cyber6Require "binaries\sing-box.exe"
+  !insertmacro Cyber6Require "binaries\usque.exe"
+  !insertmacro Cyber6Require "binaries\hev-socks5-tunnel.exe"
+  !insertmacro Cyber6Require "binaries\wintun.dll"
+  !insertmacro Cyber6Require "binaries\geoip.dat"
+  !insertmacro Cyber6Require "binaries\geosite.dat"
+  ; libcronet.dll is x64/arm64 only (no x86 build upstream).
+  ; Remove the legacy separate helper binary (<=1.0.0).
+  Delete "$INSTDIR\Cyber6Helper.exe"
+  ; Clean renamed-aside leftovers from the pre-install clear.
+  Delete "$INSTDIR\Cyber6.exe.cyber6-old"
+  Delete "$INSTDIR\WebView2Loader.dll.cyber6-old"
+  Delete "$INSTDIR\binaries\*.cyber6-old"
+
+  ; --- Shortcuts (all users; per-machine install) -----------------
   SetShellVarContext all
   CreateShortCut "$DESKTOP\Cyber6.lnk" "$INSTDIR\Cyber6.exe" "" "$INSTDIR\Cyber6.exe" 0 SW_SHOWNORMAL "" "Cyber6 VPN client"
   CreateShortCut "$SMPROGRAMS\Cyber6.lnk" "$INSTDIR\Cyber6.exe" "" "$INSTDIR\Cyber6.exe" 0 SW_SHOWNORMAL "" "Cyber6 VPN client"
 
-  ; --- Helper service ------------------------------------------------------
-  ${IfNot} ${FileExists} "$INSTDIR\Cyber6.exe"
-    MessageBox MB_ICONSTOP|MB_OK "Cyber6.exe is missing from $INSTDIR.$\n$\nPlease reinstall Cyber6." /SD IDOK
-    Abort
-  ${EndIf}
-  ${IfNot} ${FileExists} "$INSTDIR\WebView2Loader.dll"
-    MessageBox MB_ICONSTOP|MB_OK "WebView2Loader.dll is missing from $INSTDIR.$\n$\nCyber6 cannot open its window without it. Please reinstall Cyber6." /SD IDOK
-    Abort
-  ${EndIf}
-  ; Remove the legacy separate helper binary (<=1.0.0); the
-  ; service registration below migrates to Cyber6.exe.
-  Delete "$INSTDIR\Cyber6Helper.exe"
-
-  ; Create the service. binPath quoting: sc.exe needs the value after
-  ; "binPath= " to itself contain a quoted path, i.e. the command line
-  ; must read:  binPath= "\"C:\Program Files\Cyber6\Cyber6.exe\" --helper-service\""
-  ; so the stored ImagePath is "C:\Program Files\Cyber6\Cyber6.exe\" --helper-service"
-  ; (quoted, because the path contains spaces). $\" emits one literal
-  ; quote character into the command line.
-  nsExec::ExecToLog '"$SYSDIR\sc.exe" create Cyber6Helper binPath= "$\"$INSTDIR\Cyber6.exe$\" --helper-service" start= auto DisplayName= "Cyber6 Helper"'
+  ; --- Helper service ---------------------------------------------
+  ; Primary path: Cyber6.exe --install-service uses the SCM API
+  ; (CreateServiceW/ChangeServiceConfigW) directly -- no sc.exe
+  ; command-line parsing at all, so binPath quoting (the 1639
+  ; ERROR_INVALID_COMMAND_LINE failure on paths with spaces) can
+  ; never recur. It creates or repoints the service, sets
+  ; auto-start, starts it and waits for RUNNING. The installer is
+  ; already elevated. Retry: a just-uninstalled service can be
+  ; marked for deletion (1072) until handles close.
+  StrCpy $R8 0
+  StrCpy $0 1
+  cyber6_svc_retry:
+    nsExec::ExecToLog '"$INSTDIR\Cyber6.exe" --install-service --quiet'
+    Pop $0
+    StrCpy $R0 "postinstall: --install-service attempt $R8 exit $0"
+    Call Cyber6Log
+    ${If} $0 == 0
+      Goto cyber6_svc_ok
+    ${EndIf}
+    IntOp $R8 $R8 + 1
+    ${If} $R8 < 6
+      Sleep 2000
+      Goto cyber6_svc_retry
+    ${EndIf}
+  ; Fallback: sc.exe with backslash-escaped inner binPath quotes.
+  ; Without the backslashes the parser splits "C:\Program Files\..."
+  ; at the space and sc.exe fails with 1639.
+  DetailPrint "Service self-install failed ($0); trying sc.exe..."
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" create Cyber6Helper binPath= "\$\"$INSTDIR\Cyber6.exe\$\" --helper-service" start= auto DisplayName= "Cyber6 Helper"'
   Pop $0
   ${If} $0 == 1073
-    ; ERROR_SERVICE_EXISTS: upgrade over an existing registration.
-    ; Repoint it at this install dir and keep auto-start.
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" config Cyber6Helper binPath= "$\"$INSTDIR\Cyber6.exe$\" --helper-service" start= auto DisplayName= "Cyber6 Helper"'
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" config Cyber6Helper binPath= "\$\"$INSTDIR\Cyber6.exe\$\" --helper-service" start= auto DisplayName= "Cyber6 Helper"'
     Pop $0
   ${EndIf}
+  StrCpy $R0 "postinstall: sc.exe create/config exit $0"
+  Call Cyber6Log
   ${If} $0 != 0
-    MessageBox MB_ICONSTOP|MB_OK "Failed to install the Cyber6Helper Windows service (sc.exe exit code $0).$\n$\nCyber6 will not be able to connect without it. If you just uninstalled Cyber6, restart Windows and run this installer again. Otherwise, run the installer as administrator and retry." /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "Failed to install the Cyber6Helper Windows service (exit code $0).$\n$\nCyber6 will not be able to connect without it. Restart Windows and run this installer again as administrator. If it still fails, send $INSTDIR\install.log for diagnosis." /SD IDOK
     Abort
   ${EndIf}
-
-  ; Description is cosmetic; failure here must not fail the install.
-  nsExec::ExecToLog '"$SYSDIR\sc.exe" description Cyber6Helper "Privileged helper for Cyber6: Wintun adapter, routes, DNS and core processes. Installed automatically with Cyber6."'
-  Pop $0
-
-  ; Start it now (auto-start covers future boots). 1056 =
-  ; ERROR_SERVICE_ALREADY_RUNNING counts as success.
   nsExec::ExecToLog '"$SYSDIR\sc.exe" start Cyber6Helper'
   Pop $0
   ${If} $0 != 0
   ${AndIf} $0 != 1056
-    MessageBox MB_ICONSTOP|MB_OK "The Cyber6Helper service was installed but failed to start (sc.exe exit code $0).$\n$\nCyber6 will not be able to connect until it runs. Check the Windows Event Viewer (System log, Service Control Manager) for the reason, then start the 'Cyber6 Helper' service or reinstall Cyber6." /SD IDOK
+    StrCpy $R0 "postinstall: sc.exe start exit $0"
+    Call Cyber6Log
+    MessageBox MB_ICONSTOP|MB_OK "The Cyber6Helper service was installed but failed to start (exit code $0).$\n$\nCheck Windows Event Viewer (System log, Service Control Manager) for the reason, then run this installer again. Details: $INSTDIR\install.log" /SD IDOK
     Abort
   ${EndIf}
-
-  ; sc.exe start returns once the start is pending; confirm RUNNING.
+  cyber6_svc_ok:
+  ; Cosmetic display name + description (failure never fails install).
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" config Cyber6Helper DisplayName= "Cyber6 Helper"'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" description Cyber6Helper "Privileged helper for Cyber6: Wintun adapter, routes, DNS and core processes. Installed automatically with Cyber6."'
+  Pop $0
+  ; --- Self-check: service RUNNING and pointing at THIS install ---
   StrCpy $R7 0
   ${Do}
     StrCpy $R0 "RUNNING"
@@ -286,12 +381,29 @@ FunctionEnd
       ${ExitDo}
     ${EndIf}
     IntOp $R7 $R7 + 1
-    ${If} $R7 >= 20
-      MessageBox MB_ICONSTOP|MB_OK "The Cyber6Helper service did not reach the RUNNING state within 10 seconds.$\n$\nCyber6 will not be able to connect until it runs. Check the Windows Event Viewer (System log, Service Control Manager) for the reason, then start the 'Cyber6 Helper' service or reinstall Cyber6." /SD IDOK
+    ${If} $R7 >= 30
+      StrCpy $R0 "postinstall FAILED: service not RUNNING in 15s"
+      Call Cyber6Log
+      MessageBox MB_ICONSTOP|MB_OK "The Cyber6Helper service did not reach the RUNNING state within 15 seconds.$\n$\nCheck Windows Event Viewer (System log, Service Control Manager) for the reason, then run this installer again. Details: $INSTDIR\install.log" /SD IDOK
       Abort
     ${EndIf}
     Sleep 500
   ${Loop}
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" qc Cyber6Helper'
+  Pop $0
+  Pop $1
+  StrCpy $R0 $1
+  StrCpy $R1 "$INSTDIR\Cyber6.exe"
+  Call Cyber6StrContains
+  ${If} $R2 != 1
+    StrCpy $R0 "postinstall FAILED: service binPath does not point at $INSTDIR\Cyber6.exe"
+    Call Cyber6Log
+    MessageBox MB_ICONSTOP|MB_OK "The Cyber6Helper service is registered to a different folder than $INSTDIR.$\n$\nRestart Windows and run this installer again. Details: $INSTDIR\install.log" /SD IDOK
+    Abort
+  ${EndIf}
+  StrCpy $R0 "postinstall: OK, service RUNNING at $INSTDIR\Cyber6.exe"
+  Call Cyber6Log
+  DetailPrint "Cyber6Helper service installed and running."
 !macroend
 
 ; ---------------------------------------------------------------------------

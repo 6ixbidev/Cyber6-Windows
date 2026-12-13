@@ -189,6 +189,7 @@ pub fn install_service() -> HelperResult<()> {
     // Quoted binPath so install folders with spaces work.
     let bin_path = wide(&format!("\"{}\" --helper-service", exe.display()));
     let name = wide(SERVICE_NAME);
+    let display = wide("Cyber6 Helper");
 
     // SAFETY: all pointers are NUL-terminated UTF-16 buffers that
     // outlive the calls; handles are closed on every path.
@@ -207,7 +208,7 @@ pub fn install_service() -> HelperResult<()> {
         let mut service: SC_HANDLE = CreateServiceW(
             scm,
             name.as_ptr(),
-            name.as_ptr(),
+            display.as_ptr(),
             SERVICE_ALL_ACCESS,
             SERVICE_WIN32_OWN_PROCESS,
             SERVICE_AUTO_START,
@@ -241,7 +242,7 @@ pub fn install_service() -> HelperResult<()> {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                name.as_ptr(),
+                display.as_ptr(),
             );
             if ok == 0 {
                 let err = last_error();

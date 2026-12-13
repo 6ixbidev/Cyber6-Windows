@@ -156,7 +156,9 @@ pub fn run_helper_mode() -> Option<i32> {
             Ok(()) => Some(0),
             Err(e) => {
                 startup_log(&format!("helper mode {mode} failed: {e}"));
-                if mode == "install" {
+                // --quiet: the NSIS installer retries and reports
+                // the exact failure itself; no popup per attempt.
+                if mode == "install" && !args.iter().any(|a| a == "--quiet") {
                     show_fatal_dialog(&format!("Cyber6 helper service install failed:\n{e}"));
                 }
                 Some(1)
