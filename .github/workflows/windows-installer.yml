@@ -65,16 +65,12 @@ jobs:
       - name: Test Rust crates
         run: cargo test -p cyber6-core -p cyber6-helper --locked
 
-      - name: Build Cyber6Helper (release)
-        run: cargo build --release -p cyber6-helper --locked
-
-      # Downloads the pinned cores from official URLs, verifies every
-      # SHA-256 (hard failure on mismatch), checks the exact bundle
-      # file set, and stages Cyber6Helper as the Tauri sidecar.
-      # -RequireHelper: never produce a bundle without the service.
+      # Single binary: Cyber6.exe --helper-service is the service;
+      # no separate helper exe. package-cores stages WebView2Loader.dll
+      # from the webview2-com-sys crate in the cargo registry.
       - name: Fetch cores and stage bundle
         shell: pwsh
-        run: ./scripts/package-cores.ps1 -RequireHelper
+        run: ./scripts/package-cores.ps1
 
       # beforeBuildCommand re-runs `npm run build`; NSIS target and
       # per-machine mode come from src-tauri/tauri.conf.json.
