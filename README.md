@@ -17,6 +17,16 @@
   <a href="https://t.me/the6ixbiprojects"><img src="https://img.shields.io/badge/Telegram-6ixbi%20Projects-2CA5E0" alt="Telegram"></a>
 </p>
 
+## Screenshots
+
+![V2Ray connected](docs/screenshots/v2ray-connected.jpg)
+
+![WireGuard connected](docs/screenshots/wireguard-connected.jpg)
+
+![WireGuard home](docs/screenshots/wireguard-home.jpg)
+
+![Support](docs/screenshots/support.jpg)
+
 ## Download
 
 Get the installer for your architecture (x64 / x86 / ARM64) from the
