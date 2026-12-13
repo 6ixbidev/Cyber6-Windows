@@ -68,6 +68,9 @@ jobs:
       # Single binary: Cyber6.exe --helper-service is the service;
       # no separate helper exe. package-cores stages WebView2Loader.dll
       # from the webview2-com-sys crate in the cargo registry.
+      - name: Fetch Rust dependencies (WebView2Loader source)
+        run: cargo fetch --locked
+
       - name: Fetch cores and stage bundle
         shell: pwsh
         run: ./scripts/package-cores.ps1
