@@ -86,6 +86,7 @@ jobs:
           if fa_lines:
               fa = fa_lines
 
+          tag = url.rstrip("/").split("/")[-1]
           lines = [f"<b>{html.escape(title)}</b>", ""]
           lines += [html.escape(b) for b in en]
           if platform == "Android":
@@ -97,7 +98,7 @@ jobs:
           if platform == "Android":
               lines += ["", "⚠️ اگه هشدار Play Protect اومد، روی More details بزن و بعد Install anyway رو انتخاب کن"]
           lines += ["",
-                    f'<a href="{universal}">Download Universal | &#x200f;Universal دانلود نسخه</a>',
+                    f'<a href="{universal}">Download Universal {tag} | &#x200f;Universal دانلود نسخه</a>',
                     f'<a href="https://github.com/{repo}">GitHub Project | گیت‌هاب پروژه</a>',
                     '<a href="https://github.com/6ixbidev">GitHub 6ixbidev | &#x200f;6ixbidev گیت‌هاب</a>',
                     "", f"#Cyber6 #{platform}"]
