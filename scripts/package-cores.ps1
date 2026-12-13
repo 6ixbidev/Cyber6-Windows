@@ -75,6 +75,28 @@ function Assert-BundleFile([string]$Path, [string]$What) {
 Write-Host '== Fetching pinned cores (SHA-256 verified) =='
 & (Join-Path $PSScriptRoot 'fetch-cores.ps1')
 
+# WebView2Loader.dll is a load-time import of Cyber6.exe and must ship
+# beside it. fetch-cores does not produce it; take the x64 loader from
+# the webview2-com-sys crate (already in the cargo registry after the
+# Rust test/build steps), falling back to target\release.
+$LoaderDst = Join-Path $BinDir 'WebView2Loader.dll'
+if (-not (Test-Path $LoaderDst)) {
+    $candidates = @(
+        (Join-Path $Root 'target\release\WebView2Loader.dll')
+    )
+    $registry = Join-Path $env:USERPROFILE '.cargo\registry\src'
+    if (Test-Path $registry) {
+        $candidates += Get-ChildItem $registry -Recurse -Filter 'WebView2Loader.dll' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'webview2-com-sys.*\\x64\\' } |
+            ForEach-Object { $_.FullName }
+    }
+    $loader = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $loader) { throw 'WebView2Loader.dll not found in target\release or cargo registry' }
+    New-Item -ItemType Directory -Force $BinDir | Out-Null
+    Copy-Item $loader $LoaderDst -Force
+    Write-Host "  staged WebView2Loader.dll from $loader"
+}
+
 Write-Host '== Verifying bundle resource set =='
 foreach ($file in $CoreFiles) {
     Assert-BundleFile (Join-Path $BinDir $file) "core binaries\$file"
