@@ -89,17 +89,17 @@ jobs:
           lines = [f"<b>{html.escape(title)}</b>", "", "What's new:"]
           lines += [html.escape(b) for b in en]
           if platform == "Android":
-              lines += ["", "⚠️ If Play Protect blocks install: More details ← Install anyway"]
+              lines += ["", "⚠️ Play Protect: More details ← Install anyway"]
           lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
                     "", "تغییرات این نسخه:"]
           lines += [html.escape(b) for b in fa]
           lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱"]
           if platform == "Android":
-              lines += ["", "⚠️ اگه Play Protect جلوی نصب رو گرفت: More details ← Install anyway"]
+              lines += ["", "⚠️ پلی‌پروتکت: More details ← Install anyway"]
           lines += ["",
-                    f'<a href="{universal}">Download Universal | دانلود نسخه Universal</a>',
-                    f'<a href="https://github.com/{repo}">GitHub Project | گیت‌هاب پروژه</a>',
-                    '<a href="https://github.com/6ixbidev">GitHub &#x2066;6ixbidev&#x2069; | گیت‌هاب &#x2066;6ixbidev&#x2069;</a>',
+                    f'<a href="{universal}">Download | دانلود</a>',
+                    f'<a href="https://github.com/{repo}">Project | پروژه</a>',
+                    '<a href="https://github.com/6ixbidev">&#x2066;6ixbidev&#x2069;</a>',
                     "", f"#Cyber6 #{platform}"]
           caption = "\n".join(lines)
           photo = f"https://raw.githubusercontent.com/{repo}/main/.github/cyber6-logo.png"
