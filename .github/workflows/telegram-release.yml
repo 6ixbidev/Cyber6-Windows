@@ -28,10 +28,6 @@ on:
         required: false
         type: boolean
         default: false
-      post_only:
-        required: false
-        type: boolean
-        default: false
 
 jobs:
   telegram:
@@ -46,27 +42,29 @@ jobs:
           RELEASE_BODY_FA: ${{ inputs.body_fa }}
           RELEASE_URL: ${{ github.event.release.html_url || inputs.url }}
           UNIVERSAL_URL: ${{ inputs.universal_url }}
-          PLATFORM: ${{ inputs.platform || 'Android' }}
+          PLATFORM: ${{ inputs.platform }}
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import html, json, os, re, urllib.request
+          import html, json, os, re, urllib.request, urllib.error
 
           repo = os.environ["REPO"]
-          platform = os.environ.get("PLATFORM") or "Android"
+          platform = os.environ.get("PLATFORM") or ("Windows" if "Windows" in repo else "Android")
           name = os.environ["RELEASE_NAME"]
           title = name if platform in name else f"{name.replace('Cyber6', 'Cyber6 ' + platform, 1)}"
           url = os.environ["RELEASE_URL"]
           universal = os.environ.get("UNIVERSAL_URL", "")
           if not universal:
               tag = url.rstrip("/").split("/")[-1]
-              universal = f"https://github.com/{repo}/releases/download/{tag}/Cyber6-{tag}-universal.apk"
+              universal = (f"https://github.com/{repo}/releases/download/{tag}/Cyber6-Windows-{tag}-Setup-x64.exe"
+                           if platform == "Windows" else
+                           f"https://github.com/{repo}/releases/download/{tag}/Cyber6-{tag}-universal.apk")
 
           def bullets(body):
               out = []
               for line in (body or "").splitlines():
                   line = line.strip()
-                  if line.lower().startswith("downloads"):
+                  if line.lower().startswith("downloads") or "تغییرات" in line or line.startswith("## Download"):
                       break
                   if line.startswith("- "):
                       out.append("• " + line[2:].strip())
@@ -81,6 +79,9 @@ jobs:
               if "تغییرات" in line:
                   in_fa = True
                   continue
+              if in_fa and line.strip().startswith("## "):
+                  in_fa = False
+                  continue
               if in_fa and line.strip().startswith("- "):
                   fa_lines.append("• " + line.strip()[2:].strip())
           if fa_lines:
@@ -93,11 +94,10 @@ jobs:
           lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
                     "", "تغییرات این نسخه:"]
           lines += [html.escape(b) for b in fa]
-          lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱"]
           if platform == "Android":
               lines += ["", "⚠️ اگه Play Protect جلوی نصب رو گرفت: More details ← Install anyway"]
           lines += ["",
-                    f'<a href="{universal}">Download Universal | دانلود نسخه Universal</a>',
+                    f'<a href="{universal}">Download x64 | دانلود نسخه x64</a>' if platform == "Windows" else f'<a href="{universal}">Download Universal | دانلود نسخه Universal</a>',
                     f'<a href="https://github.com/{repo}">GitHub Project | گیت‌هاب پروژه</a>',
                     '<a href="https://github.com/6ixbidev">GitHub &#x2066;6ixbidev&#x2069; | گیت‌هاب &#x2066;6ixbidev&#x2069;</a>',
                     "", f"#Cyber6 #{platform}"]
@@ -114,10 +114,15 @@ jobs:
               data=payload,
               headers={"Content-Type": "application/json"},
           )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              print(resp.status)
+          print("caption chars:", len(caption))
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print(resp.status)
+          except urllib.error.HTTPError as e:
+              print("telegram error:", e.read().decode(errors="replace"))
+              raise
+          PY
       - name: Send release files via local Bot API server
-        if: ${{ !inputs.post_only }}
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -146,19 +151,22 @@ jobs:
             sleep 10
           done
           [ -n "$ASSETS" ] || { echo "no release assets found"; exit 1; }
+          mapfile -t ASSET_LINES <<< "$ASSETS"
+          TOTAL=${#ASSET_LINES[@]}
           i=0; MEDIA='['; ARGS=()
-          while read -r NAME URL; do
+          for LINE in "${ASSET_LINES[@]}"; do
+            read -r NAME URL <<< "$LINE"
             curl -fL -o "$NAME" "$URL"
-            if [ $i -eq 0 ]; then
-              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\"}"
+            [ $i -gt 0 ] && MEDIA="$MEDIA,"
+            if [ $i -eq $((TOTAL-1)) ]; then
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
             else
-              MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             fi
             ARGS+=(-F "file$i=@$NAME")
             i=$((i+1))
-          done <<< "$ASSETS"
+          done
           MEDIA="$MEDIA]"
+          echo "Sending $TOTAL files as one album, caption: Cyber6 $TAG For $PLATFORM"
           curl -f --form-string chat_id=@the6ixbiprojects --form-string media="$MEDIA" "${ARGS[@]}" \
             "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"
-          curl -f --form-string chat_id=@the6ixbiprojects --form-string text="Cyber6 $TAG For $PLATFORM" \
-            "http://localhost:8081/bot$BOT_TOKEN/sendMessage"
