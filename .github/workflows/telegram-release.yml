@@ -156,8 +156,7 @@ jobs:
           media=[]
           for i,name in enumerate(assets):
               item={"type":"document","media":f"attach://file{i}"}
-              if i==len(assets)-1:
-                  item["caption"]=f"Cyber6 {os.environ['TAG']} For {os.environ['PLATFORM']}"
+              item["caption"]=f"Cyber6 {os.environ['TAG']} For {os.environ['PLATFORM']}"
               media.append(item)
           boundary=uuid.uuid4().hex
           body=b""
