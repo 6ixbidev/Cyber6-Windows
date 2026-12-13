@@ -146,29 +146,17 @@ jobs:
             sleep 10
           done
           [ -n "$ASSETS" ] || { echo "no release assets found"; exit 1; }
-          ASSETS="$ASSETS" TAG="$TAG" PLATFORM="$PLATFORM" BOT_TOKEN="$BOT_TOKEN" python3 - <<'PYEOF'
-          import json, os, urllib.request, uuid
-          assets=[]
-          for line in os.environ["ASSETS"].splitlines():
-              name,url=line.split(None,1)
-              urllib.request.urlretrieve(url,name)
-              assets.append(name)
-          media=[]
-          for i,name in enumerate(assets):
-              item={"type":"document","media":f"attach://file{i}"}
-              item["caption"]=f"Cyber6 {os.environ['TAG']} For {os.environ['PLATFORM']}"
-              media.append(item)
-          boundary=uuid.uuid4().hex
-          body=b""
-          def field(name,value):
-              return f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
-          body+=field("chat_id","@the6ixbiprojects")
-          body+=field("media",json.dumps(media))
-          for i,name in enumerate(assets):
-              body+=f"--{boundary}\r\nContent-Disposition: form-data; name=\"file{i}\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode()
-              body+=open(name,"rb").read()+b"\r\n"
-          body+=f"--{boundary}--\r\n".encode()
-          req=urllib.request.Request(f"http://localhost:8081/bot{os.environ['BOT_TOKEN']}/sendMediaGroup",data=body,headers={"Content-Type":f"multipart/form-data; boundary={boundary}"})
-          with urllib.request.urlopen(req,timeout=600) as r:
-              print(r.status, r.read()[:200])
-          PYEOF
+          i=0; MEDIA='['; ARGS=()
+          while read -r NAME URL; do
+            curl -fL -o "$NAME" "$URL"
+            if [ $i -eq 0 ]; then
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
+            else
+              MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
+            fi
+            ARGS+=(-F "file$i=@$NAME")
+            i=$((i+1))
+          done <<< "$ASSETS"
+          MEDIA="$MEDIA]"
+          curl -f --form-string chat_id=@the6ixbiprojects --form-string media="$MEDIA" "${ARGS[@]}" \
+            "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"
