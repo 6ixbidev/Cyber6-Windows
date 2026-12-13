@@ -114,6 +114,7 @@ jobs:
             exit 0
           fi
           TAG="${RELEASE_URL##*/}"
+          case "$REPO" in *Windows*) PLATFORM=Windows;; *) PLATFORM=Android;; esac
           docker run -d --name tgapi -p 8081:8081 \
             -e TELEGRAM_API_ID="$API_ID" -e TELEGRAM_API_HASH="$API_HASH" \
             aiogram/telegram-bot-api:latest --local
@@ -126,7 +127,7 @@ jobs:
           while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
             if [ $i -eq 0 ]; then
-              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For ${{ inputs.platform || 'Android' }}\"}"
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
             else
               MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             fi
