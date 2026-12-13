@@ -122,8 +122,17 @@ jobs:
             sleep 2
           done
           ASSETS=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "import json,sys; [print(a['name'], a['browser_download_url']) for a in json.load(sys.stdin)['assets'] if a['name'].endswith(('.apk','.exe'))]")
-          echo "$ASSETS" | while read -r NAME URL; do
+          i=0; MEDIA='['; ARGS=()
+          while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
-            curl -f -F chat_id=@the6ixbiprojects -F document=@"$NAME" \
-              "http://localhost:8081/bot$BOT_TOKEN/sendDocument"
-          done
+            if [ $i -eq 0 ]; then
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For ${{ inputs.platform || 'Android' }}\"}"
+            else
+              MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
+            fi
+            ARGS+=(-F "file$i=@$NAME")
+            i=$((i+1))
+          done <<< "$ASSETS"
+          MEDIA="$MEDIA]"
+          curl -f -F chat_id=@the6ixbiprojects -F media="$MEDIA" "${ARGS[@]}" \
+            "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"
