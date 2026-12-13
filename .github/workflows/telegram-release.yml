@@ -128,6 +128,7 @@ jobs:
           API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           RELEASE_URL: ${{ github.event.release.html_url || inputs.url }}
           REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
             echo "TELEGRAM_API_ID/API_HASH secrets not set; skipping file upload"
@@ -143,7 +144,7 @@ jobs:
             sleep 2
           done
           for try in $(seq 1 30); do
-            ASSETS=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "import json,sys; [print(a['name'], a['browser_download_url']) for a in json.load(sys.stdin)['assets'] if a['name'].endswith(('.apk','.exe')) and a.get('state')=='uploaded']")
+            ASSETS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "import json,sys; [print(a['name'], a['browser_download_url']) for a in json.load(sys.stdin)['assets'] if a['name'].endswith(('.apk','.exe')) and a.get('state')=='uploaded']" || true)
             COUNT=$(printf '%s' "$ASSETS" | grep -c . || true)
             echo "assets ready: $COUNT"
             [ "$COUNT" -ge 3 ] && break
