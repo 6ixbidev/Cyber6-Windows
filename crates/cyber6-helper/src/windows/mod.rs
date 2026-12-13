@@ -15,7 +15,7 @@
 //!   crash-safe saved state).
 //! - REAL code (runtime unproven): per-process WFP app-id
 //!   filters ([`process_filter`], dynamic session; semantics in
-//!   `crate::process_policy`) and MASQUE Iran-mode aggregated
+//!   `crate::process_policy`) and MASQUE Iran-mode exact
 //!   exclusion routes in [`platform`] (IP Helper API).
 //!   usque `nativetun` spawn and the hev tun2socks companion
 //!   for Xray are wired in [`platform`]; MASQUE proxy mode

@@ -210,7 +210,7 @@ pub enum AllowRule {
 }
 
 /// UI + helper binaries permitted by app ID (install dir).
-pub const APP_BINARY_NAMES: [&str; 2] = ["Cyber6.exe", "Cyber6Helper.exe"];
+pub const APP_BINARY_NAMES: [&str; 2] = ["Cyber6.exe", "Cyber6.exe --helper-service"];
 /// Core binaries permitted by app ID (`binaries/` under install dir).
 /// Must match `cyber6-core`'s `CoreKind::exe_name` values.
 pub const CORE_BINARY_NAMES: [&str; 4] = [
@@ -392,7 +392,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(APP_BINARY_NAMES, ["Cyber6.exe", "Cyber6Helper.exe"]);
+        assert_eq!(APP_BINARY_NAMES, ["Cyber6.exe", "Cyber6.exe --helper-service"]);
         assert_eq!(CORE_BINARY_NAMES.len(), 4);
     }
 }

@@ -47,6 +47,7 @@ export interface Settings {
   language: Language;
   theme: Theme;
   iranMode: boolean;
+  blockAds: boolean;
   smartConnect: boolean;
   autoScan: boolean;
   killSwitch: boolean;
@@ -57,9 +58,20 @@ export interface Settings {
   autostart: boolean;
   autoConnectOnBoot: boolean;
   routingRules: RoutingRule[];
+  /** Per-app tunnel entries: bare exe names (chrome.exe) and/or
+   *  full exe paths picked in File Explorer. */
   tunnelProcesses: string[];
   /** Per-process tunnel mode (Windows per-app equivalent). */
   perProcessMode?: PerProcessMode;
+}
+
+/** One app returned by the native File Explorer picker
+ *  (`pick_tunnel_apps`): full path, basename, best-effort icon
+ *  as a PNG data URL (null/absent = show name + path only). */
+export interface PickedApp {
+  path: string;
+  name: string;
+  icon?: string | null;
 }
 
 export interface SelectedProfiles {
@@ -81,6 +93,7 @@ export const defaultSettings: Settings = {
   language: "fa",
   theme: "dark",
   iranMode: false,
+  blockAds: false,
   smartConnect: false,
   autoScan: false,
   killSwitch: false,

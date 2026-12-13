@@ -3,7 +3,7 @@ name = "cyber6-helper"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cyber6 Windows privileged helper service (Cyber6Helper.exe): ACL'd named-pipe IPC, tunnel state machine, routes/DNS/kill-switch ownership. Windows runtime behaviour is unproven until tested on a real Windows machine."
+description = "Cyber6 Windows privileged helper service (Cyber6.exe --helper-service): ACL'd named-pipe IPC, tunnel state machine, routes/DNS/kill-switch ownership. Windows runtime behaviour is unproven until tested on a real Windows machine."
 
 [[bin]]
 name = "Cyber6Helper"

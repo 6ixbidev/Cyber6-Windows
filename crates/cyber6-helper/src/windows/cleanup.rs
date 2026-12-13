@@ -193,8 +193,8 @@ fn clean_own_stale(exe_dir: &Path, lines: &mut Vec<String>) {
                 }
             }
             // Clear static DNS back to DHCP on the leftover
-            // adapter; a dead adapter holding 1.1.1.1 as static
-            // DNS is harmless only until it is reused.
+            // adapter; a dead adapter holding our tunnel DNS
+            // as static DNS is harmless only until it is reused.
             let v4 = set_dns(iface, &[], false);
             let _ = set_dns(iface, &[], true);
             match v4 {
@@ -245,11 +245,17 @@ fn clean_own_stale(exe_dir: &Path, lines: &mut Vec<String>) {
     }
 
     // 3. MASQUE Iran exclusion routes left by a crash. Signature:
-    //    exact aggregated destination + metric 1 + netmgmt
-    //    protocol (what Cyber6 installs). A user's own static
-    //    route to one of these /16s via a gateway would need
-    //    the same signature to be touched.
-    let (v4_routes, v6_routes) = cyber6_core::iran_data::masque_iran_exclusions_aggregated();
+    //    exclusion-set destination + metric 1 + netmgmt
+    //    protocol (what Cyber6 installs). The set is the exact
+    //    routes this build installs UNION the legacy aggregated
+    //    routes an older build installed, so an upgrade does
+    //    not strand the old supernets. A user's own static
+    //    route to one of these destinations via a gateway
+    //    would need the same signature to be touched.
+    let (mut v4_routes, mut v6_routes) = cyber6_core::iran_data::iran_exclusions_exact();
+    let (legacy_v4, legacy_v6) = cyber6_core::iran_data::masque_iran_exclusions_aggregated();
+    v4_routes.extend(legacy_v4);
+    v6_routes.extend(legacy_v6);
     for (ipv4, routes) in [(true, &v4_routes), (false, &v6_routes)] {
         let wanted: HashSet<(IpAddr, u8)> = routes
             .iter()

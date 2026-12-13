@@ -2,7 +2,8 @@
 ;
 ; Install layout this file assumes (see docs/PACKAGING.md):
 ;   $INSTDIR\Cyber6.exe            Tauri UI (mainBinaryName)
-;   $INSTDIR\Cyber6Helper.exe      privileged helper (bundle.externalBin)
+;   (single binary: Cyber6.exe --helper-service IS the service;
+;    no Cyber6Helper.exe ships anymore)
 ;   $INSTDIR\binaries\<cores>      xray/sing-box/usque/hev/wintun/geo data
 ;   $INSTDIR\licenses\<licenses>   core license files + cores-manifest.json
 ;
@@ -161,14 +162,12 @@ Function Cyber6CloseForUpgrade
   Pop $0
   ; If the service still has not stopped (stop timed out above), its
   ; exe stays locked; force it down so the file can be replaced.
-  StrCpy $R0 "STOPPED"
-  Call Cyber6ServiceState
-  ${If} $R9 != 1060
-  ${AndIf} $R2 != 1
-    DetailPrint "Cyber6Helper still running; forcing it down for the upgrade..."
-    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM Cyber6Helper.exe'
-    Pop $0
-  ${EndIf}
+  ; Legacy <=1.0.0 installs ran a separate Cyber6Helper.exe
+  ; service binary. It was stopped above; kill any straggler so
+  ; the file can be removed and the service repointed at
+  ; Cyber6.exe --helper-service in post-install.
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM Cyber6Helper.exe'
+  Pop $0
   ; Wait (up to ~10 s) until the two exes can be opened for writing,
   ; i.e. no process still holds them, before NSIS overwrites them.
   StrCpy $R7 0
@@ -177,15 +176,6 @@ Function Cyber6CloseForUpgrade
     ${If} ${FileExists} "$INSTDIR\Cyber6.exe"
       ClearErrors
       FileOpen $0 "$INSTDIR\Cyber6.exe" a
-      ${If} ${Errors}
-        StrCpy $1 0
-      ${Else}
-        FileClose $0
-      ${EndIf}
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\Cyber6Helper.exe"
-      ClearErrors
-      FileOpen $0 "$INSTDIR\Cyber6Helper.exe" a
       ${If} ${Errors}
         StrCpy $1 0
       ${Else}
@@ -225,23 +215,30 @@ FunctionEnd
   CreateShortCut "$SMPROGRAMS\Cyber6.lnk" "$INSTDIR\Cyber6.exe" "" "$INSTDIR\Cyber6.exe" 0 SW_SHOWNORMAL "" "Cyber6 VPN client"
 
   ; --- Helper service ------------------------------------------------------
-  ${IfNot} ${FileExists} "$INSTDIR\Cyber6Helper.exe"
-    MessageBox MB_ICONSTOP|MB_OK "Cyber6Helper.exe is missing from $INSTDIR.$\n$\nThe Cyber6Helper service cannot be installed and Cyber6 will not be able to connect. Please reinstall Cyber6." /SD IDOK
+  ${IfNot} ${FileExists} "$INSTDIR\Cyber6.exe"
+    MessageBox MB_ICONSTOP|MB_OK "Cyber6.exe is missing from $INSTDIR.$\n$\nPlease reinstall Cyber6." /SD IDOK
     Abort
   ${EndIf}
+  ${IfNot} ${FileExists} "$INSTDIR\WebView2Loader.dll"
+    MessageBox MB_ICONSTOP|MB_OK "WebView2Loader.dll is missing from $INSTDIR.$\n$\nCyber6 cannot open its window without it. Please reinstall Cyber6." /SD IDOK
+    Abort
+  ${EndIf}
+  ; Remove the legacy separate helper binary (<=1.0.0); the
+  ; service registration below migrates to Cyber6.exe.
+  Delete "$INSTDIR\Cyber6Helper.exe"
 
   ; Create the service. binPath quoting: sc.exe needs the value after
   ; "binPath= " to itself contain a quoted path, i.e. the command line
-  ; must read:  binPath= "\"C:\Program Files\Cyber6\Cyber6Helper.exe\""
-  ; so the stored ImagePath is "C:\Program Files\Cyber6\Cyber6Helper.exe"
+  ; must read:  binPath= "\"C:\Program Files\Cyber6\Cyber6.exe\" --helper-service\""
+  ; so the stored ImagePath is "C:\Program Files\Cyber6\Cyber6.exe\" --helper-service"
   ; (quoted, because the path contains spaces). $\" emits one literal
   ; quote character into the command line.
-  nsExec::ExecToLog '"$SYSDIR\sc.exe" create Cyber6Helper binPath= "$\"$INSTDIR\Cyber6Helper.exe$\"" start= auto DisplayName= "Cyber6 Helper"'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" create Cyber6Helper binPath= "$\"$INSTDIR\Cyber6.exe$\" --helper-service" start= auto DisplayName= "Cyber6 Helper"'
   Pop $0
   ${If} $0 == 1073
     ; ERROR_SERVICE_EXISTS: upgrade over an existing registration.
     ; Repoint it at this install dir and keep auto-start.
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" config Cyber6Helper binPath= "$\"$INSTDIR\Cyber6Helper.exe$\"" start= auto DisplayName= "Cyber6 Helper"'
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" config Cyber6Helper binPath= "$\"$INSTDIR\Cyber6.exe$\" --helper-service" start= auto DisplayName= "Cyber6 Helper"'
     Pop $0
   ${EndIf}
   ${If} $0 != 0
@@ -290,6 +287,11 @@ FunctionEnd
   ; (a handle is still open somewhere, e.g. services.msc; Windows
   ; removes it once handles close or after a restart) -- both are OK.
   Call un.Cyber6StopService
+  ; Single binary: close the UI too so files can be deleted.
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM Cyber6.exe'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM Cyber6Helper.exe'
+  Pop $0
   DetailPrint "Removing Cyber6Helper service..."
   nsExec::ExecToLog '"$SYSDIR\sc.exe" delete Cyber6Helper'
   Pop $0

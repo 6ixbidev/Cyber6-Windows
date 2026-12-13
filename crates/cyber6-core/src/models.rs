@@ -278,6 +278,11 @@ pub struct Settings {
     pub language: Language,
     pub theme: Theme,
     pub iran_mode: bool,
+    /// Ad blocker (Android `blockAds`, Routing & tunnel):
+    /// reject known ad-serving domains in V2Ray/WireGuard;
+    /// MASQUE has no routing layer and is unaffected.
+    #[serde(default)]
+    pub block_ads: bool,
     /// V2Ray section toggle (Android Smart Connect).
     pub smart_connect: bool,
     /// WireGuard/MASQUE section toggle (endpoint/SNI auto-scan).
@@ -300,7 +305,9 @@ pub struct Settings {
     #[serde(default)]
     pub routing_rules: Vec<RoutingRule>,
     /// Per-process tunnel selection (Windows per-app equivalent):
-    /// process executable names forced through / kept out of the tunnel.
+    /// process executable names and/or full exe paths (picked in
+    /// File Explorer) forced through / kept out of the tunnel,
+    /// per `per_process_mode`.
     #[serde(default)]
     pub tunnel_processes: Vec<String>,
     /// Legacy «Add site — Iran mode» entries (removed from the UI:
@@ -368,6 +375,7 @@ impl Default for Settings {
             language: Language::Fa,
             theme: Theme::Dark,
             iran_mode: false,
+            block_ads: false,
             smart_connect: false,
             auto_scan: false,
             kill_switch: false,

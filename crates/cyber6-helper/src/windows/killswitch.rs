@@ -15,7 +15,7 @@
 //!   filter (weight 1) per layer. Sublayer weight 0x8000.
 //! - App permits use `FwpmGetAppIdFromFileName0` on the fixed
 //!   install paths supplied by the platform layer (Cyber6.exe,
-//!   Cyber6Helper.exe, binaries/{xray,sing-box,usque,
+//!   Cyber6.exe --helper-service, binaries/{xray,sing-box,usque,
 //!   hev-socks5-tunnel}.exe). A missing binary is skipped with a log
 //!   line (it cannot run anyway); if *no* app permit could be
 //!   installed, engagement fails rather than blocking reconnect.
@@ -36,7 +36,7 @@
 //! Runtime behaviour is unproven until tested on a real Windows
 //! machine: kill the core mid-session, confirm non-allowlisted
 //! egress is blocked after 5 s, manual stop / release / reconnect
-//! restore connectivity, and killing Cyber6Helper.exe also restores
+//! restore connectivity, and killing Cyber6.exe --helper-service also restores
 //! it (dynamic session).
 
 use super::wide;

@@ -169,7 +169,7 @@ pub fn run_console() -> HelperResult<()> {
 }
 
 /// One-click self-install, run elevated by the app via UAC
-/// (`Cyber6Helper.exe --install-service`). Creates the service
+/// (`Cyber6.exe --helper-service --install-service`). Creates the service
 /// pointing at THIS exe, or re-registers an existing (possibly
 /// stale, old-folder) service to this exe path, then starts it
 /// and waits until RUNNING. The user never needs manual sc.exe
@@ -187,7 +187,7 @@ pub fn install_service() -> HelperResult<()> {
     let exe = std::env::current_exe()
         .map_err(|e| HelperError::Platform(format!("cannot locate helper exe: {e}")))?;
     // Quoted binPath so install folders with spaces work.
-    let bin_path = wide(&format!("\"{}\"", exe.display()));
+    let bin_path = wide(&format!("\"{}\" --helper-service", exe.display()));
     let name = wide(SERVICE_NAME);
 
     // SAFETY: all pointers are NUL-terminated UTF-16 buffers that

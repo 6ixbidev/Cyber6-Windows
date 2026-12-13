@@ -100,7 +100,7 @@ pub fn masked(addr: IpAddr, prefix_len: u8) -> IpAddr {
     }
 }
 
-/// Parse `addr/prefix` (the aggregated Iran exclusion lists are
+/// Parse `addr/prefix` (the exact Iran exclusion lists are
 /// strings from cyber6-core). Host bits are rejected by
 /// [`RouteSpec::new`] at construction time, not here.
 pub fn parse_cidr(text: &str) -> Result<(IpAddr, u8), String> {
@@ -174,7 +174,7 @@ pub fn split_default_specs_v6() -> [RouteSpec; 2] {
     ]
 }
 
-/// Build specs for one aggregated exclusion list via `gateway`.
+/// Build specs for one exclusion list via `gateway`.
 /// Unparsable/incoherent entries are counted, not silently
 /// dropped: the caller fails the install (and rolls back) when
 /// the count is non-zero, because a partial exclusion set would
@@ -349,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusion_specs_parse_aggregated_lists_and_count_invalid() {
+    fn exclusion_specs_parse_exclusion_lists_and_count_invalid() {
         let routes = vec![
             "5.0.0.0/16".to_string(),
             "185.0.0.0/16".to_string(),

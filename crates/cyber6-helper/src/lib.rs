@@ -36,12 +36,13 @@
 //! an `Unsupported` error and no `Up` state is ever fabricated.
 //!
 //! Install (packaging phase, elevated, once):
-//! `sc.exe create Cyber6Helper binPath= "<install dir>\Cyber6Helper.exe" start= auto`
+//! `sc.exe create Cyber6Helper binPath= "<install dir>\Cyber6.exe --helper-service" start= auto`
 //! then `sc.exe start Cyber6Helper`. Core binaries are expected in
 //! `<install dir>\binaries\` (xray.exe / sing-box.exe), pinned and
 //! hash-verified at packaging time per docs/ARCHITECTURE.md.
 
 pub mod cleanup;
+pub mod core_bind;
 pub mod killswitch_policy;
 pub mod manager;
 pub mod process_policy;

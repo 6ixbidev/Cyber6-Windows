@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "cyber6-core"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "cyber6-helper"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "cyber6-core",
  "serde",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "cyber6-windows"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "cyber6-core",

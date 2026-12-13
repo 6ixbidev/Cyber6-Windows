@@ -261,6 +261,7 @@ fn android_settings(v: &serde_json::Value) -> Settings {
             _ => Theme::Dark,
         },
         iran_mode: b("iranMode"),
+        block_ads: b("blockAds"),
         smart_connect: b("smartConnect"),
         auto_scan: b("autoScan"),
         kill_switch: b("killSwitch"),

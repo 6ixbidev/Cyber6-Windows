@@ -1,0 +1,108 @@
+# Cyber6 Windows NSIS installer build.
+#
+# Produces an UNSIGNED installer artifact (no code-signing certificate
+# exists for this project; see docs/PACKAGING.md for the SmartScreen
+# implications). No secrets are used or needed: the pinned cores are
+# downloaded from their official upstream URLs and SHA-256-verified
+# against resources/cores/manifest.json by scripts/fetch-cores.ps1.
+#
+# This workflow has not been run yet -- its first run is part of the
+# first real Windows test.
+
+name: Windows installer (NSIS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-installer:
+    name: Build NSIS installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.1.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      # rustup ships with the windows-latest image; install stable
+      # MSVC explicitly instead of trusting the image default.
+      - name: Set up Rust (stable, MSVC)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+          $hostLine = (rustc -vV | Select-String '^host:').Line
+          if ($hostLine -notmatch 'x86_64-pc-windows-msvc') {
+            throw "expected MSVC host toolchain, got: $hostLine"
+          }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      # Platform-free logic tests, compiled and run on Windows for
+      # the first time here (helper Windows module included).
+      - name: Test Rust crates
+        run: cargo test -p cyber6-core -p cyber6-helper --locked
+
+      - name: Build Cyber6Helper (release)
+        run: cargo build --release -p cyber6-helper --locked
+
+      # Downloads the pinned cores from official URLs, verifies every
+      # SHA-256 (hard failure on mismatch), checks the exact bundle
+      # file set, and stages Cyber6Helper as the Tauri sidecar.
+      # -RequireHelper: never produce a bundle without the service.
+      - name: Fetch cores and stage bundle
+        shell: pwsh
+        run: ./scripts/package-cores.ps1 -RequireHelper
+
+      # beforeBuildCommand re-runs `npm run build`; NSIS target and
+      # per-machine mode come from src-tauri/tauri.conf.json.
+      - name: Build NSIS installer (unsigned)
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Verify installer artifact
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -Path target/release/bundle/nsis -Filter *.exe)
+          if ($installers.Count -ne 1) {
+            throw "expected exactly one NSIS installer, found $($installers.Count)"
+          }
+          $installer = $installers[0]
+          $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Installer: $($installer.Name) ($($installer.Length) bytes)"
+          Write-Host "SHA-256:   $hash"
+          "### Cyber6 Windows installer (unsigned)" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          "- File: ``$($installer.Name)``" >> $env:GITHUB_STEP_SUMMARY
+          "- Size: $($installer.Length) bytes" >> $env:GITHUB_STEP_SUMMARY
+          "- SHA-256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+          "- Unsigned: Windows SmartScreen will warn on first run (see docs/PACKAGING.md)." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4.4.3
+        with:
+          name: Cyber6-Windows-NSIS-${{ github.sha }}
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 30

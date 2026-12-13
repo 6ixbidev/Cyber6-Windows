@@ -1,6 +1,6 @@
 //! Versioned IPC protocol between the unprivileged Tauri UI
 //! (`Cyber6.exe`, interactive user) and the privileged helper service
-//! (`Cyber6Helper.exe`, SYSTEM).
+//! (`Cyber6.exe --helper-service`, SYSTEM).
 //!
 //! Transport: Windows named pipe `\\.\pipe\Cyber6Helper`, byte mode,
 //! length-prefixed JSON frames (u32 little-endian length + UTF-8 JSON).
@@ -120,7 +120,7 @@ pub enum Command {
         /// Iran mode. For Xray/sing-box this is already inlined
         /// in `config_json` and the flag is informational; for
         /// MASQUE (usque has no routing fields) the helper
-        /// installs the aggregated Iranian exclusion routes
+        /// installs the exact Iranian exclusion routes
         /// itself. Default false (pre-extension clients).
         #[serde(default)]
         iran_mode: bool,
@@ -246,7 +246,7 @@ pub struct Response {
     /// WFP per-process filters are currently installed.
     #[serde(default)]
     pub process_policy_applied: bool,
-    /// MASQUE Iran-mode aggregated exclusion routes installed.
+    /// MASQUE Iran-mode exact exclusion routes installed.
     #[serde(default)]
     pub iran_exclusions_applied: bool,
     /// Recent helper stage-log lines ("Stage: detail"), newest

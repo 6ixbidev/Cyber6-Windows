@@ -3,6 +3,7 @@
 //! Everything here is unit-testable without Windows, a tunnel, or the
 //! external core binaries.
 
+pub mod adblock;
 pub mod cloudflare;
 pub mod export;
 pub mod generate;

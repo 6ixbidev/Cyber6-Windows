@@ -45,10 +45,28 @@ use std::time::{Duration, Instant};
 /// Wintun adapter name the core config must create (helper owns
 /// routes/DNS on it; core configs must not enable `auto_route`).
 pub const TUNNEL_ADAPTER_NAME: &str = "Cyber6";
-/// Tunnel DNS resolvers applied on the adapter (Phase 2 constants;
-/// making them protocol-configurable is a v2 follow-up).
+/// Real resolvers applied on the MASQUE (`usque`) adapter:
+/// usque has no DNS capture, so system queries must reach a
+/// real resolver through the tunnel (Android MASQUE parity:
+/// 1.1.1.1 + 8.8.8.8 in Iran mode, 1.1.1.1 + 1.0.0.1
+/// otherwise; the helper does not know Iran mode at DNS
+/// time, so the pair below is used in both).
 pub const TUNNEL_DNS_V4: [&str; 2] = ["1.1.1.1", "1.0.0.1"];
 pub const TUNNEL_DNS_V6: &str = "2606:4700:4700::1111";
+/// Virtual resolver applied on the Xray/sing-box adapter.
+/// Both cores capture port-53 traffic regardless of its
+/// destination (Xray `dns-out` rule, sing-box `hijack-dns`)
+/// and answer through their split-DNS rules — Iranian names
+/// via the Iranian resolver direct, the rest via DoH through
+/// the tunnel. A real anycast address here (the old
+/// 1.1.1.1) invites Windows' encrypted-DNS auto-upgrade to
+/// turn system queries into DoH to that provider, bypassing
+/// the capture and the Iran split entirely; a virtual
+/// address inside the TUN addressing has no DoH template
+/// and is only ever reached as plain DNS into the core.
+/// Android Xray uses the same virtual address (172.19.0.2).
+pub const VIRTUAL_DNS_V4: [&str; 1] = ["172.19.0.2"];
+pub const VIRTUAL_DNS_V6: &str = "fdfe:dcba:9876::2";
 
 #[derive(Debug)]
 pub enum HelperError {
@@ -125,7 +143,7 @@ pub struct Timeouts {
     pub dns_command: Duration,
     pub stop: Duration,
     /// Whole MASQUE Iran exclusion install/remove budget
-    /// (hundreds of aggregated routes).
+    /// (thousands of exact routes).
     pub iran_routes: Duration,
 }
 
@@ -229,7 +247,7 @@ pub trait PlatformOps {
     /// Restore saved WinINET values; idempotent, and also clears a
     /// leftover saved state from a crashed previous run.
     fn restore_system_proxy(&mut self) -> HelperResult<()>;
-    /// Install MASQUE Iran-mode aggregated exclusion routes via
+    /// Install MASQUE Iran-mode exact exclusion routes via
     /// the physical gateway (helper-owned; usque config cannot
     /// express them). Default: honest Unsupported.
     fn apply_iran_exclusions(&mut self, _gateway: IpAddr, _timeout: Duration) -> HelperResult<()> {
@@ -368,13 +386,92 @@ impl StartRequest {
     }
 }
 
+/// Session-cumulative adapter counters from raw interface
+/// counters. The baseline is captured right after the adapter
+/// appears, BEFORE routes/DNS go in, so the burst of traffic
+/// the route install unleashes is counted, while any counters
+/// a stale same-name adapter carried from a previous session
+/// are subtracted. Reported counters never decrease:
+/// - baseline capture failed at start (`None`): the first
+///   successful read becomes the baseline and reports zero.
+///   The old `unwrap_or_default()` baseline reported the
+///   adapter's whole lifetime counters as this session's
+///   traffic whenever that read failed.
+/// - raw counters drop below the baseline / last raw value:
+///   the adapter was recreated (its statistics restart at
+///   zero), so the bytes already reported become an offset
+///   and counting continues from the new adapter's raw value.
+///   The old saturating subtraction reported zero until the
+///   new adapter's counters climbed past the old baseline —
+///   frozen cards, then a jump. Bytes between the last poll
+///   and the recreation are unknowable and are not invented.
+#[derive(Debug, Clone, Default)]
+struct CounterAccumulator {
+    baseline: Option<Counters>,
+    offset: Counters,
+    last_raw: Option<Counters>,
+    last_reported: Counters,
+}
+
+impl CounterAccumulator {
+    fn with_baseline(baseline: Option<Counters>) -> Self {
+        CounterAccumulator {
+            baseline,
+            ..Default::default()
+        }
+    }
+
+    fn report(&mut self, raw: Counters) -> Counters {
+        let Some(mut baseline) = self.baseline else {
+            self.baseline = Some(raw);
+            self.last_raw = Some(raw);
+            return self.last_reported;
+        };
+        let reset = |raw_dir: u64, baseline_dir: u64, last_raw_dir: Option<u64>| {
+            raw_dir < baseline_dir || last_raw_dir.is_some_and(|last| raw_dir < last)
+        };
+        if reset(
+            raw.download_bytes,
+            baseline.download_bytes,
+            self.last_raw.map(|c| c.download_bytes),
+        ) {
+            self.offset.download_bytes = self.last_reported.download_bytes;
+            baseline.download_bytes = 0;
+        }
+        if reset(
+            raw.upload_bytes,
+            baseline.upload_bytes,
+            self.last_raw.map(|c| c.upload_bytes),
+        ) {
+            self.offset.upload_bytes = self.last_reported.upload_bytes;
+            baseline.upload_bytes = 0;
+        }
+        let reported = Counters {
+            download_bytes: self
+                .offset
+                .download_bytes
+                .saturating_add(raw.download_bytes.saturating_sub(baseline.download_bytes))
+                .max(self.last_reported.download_bytes),
+            upload_bytes: self
+                .offset
+                .upload_bytes
+                .saturating_add(raw.upload_bytes.saturating_sub(baseline.upload_bytes))
+                .max(self.last_reported.upload_bytes),
+        };
+        self.baseline = Some(baseline);
+        self.last_raw = Some(raw);
+        self.last_reported = reported;
+        reported
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Session {
     server_ip: IpAddr,
     gateway: Option<IpAddr>,
     kill_switch: bool,
     proxy_mode: bool,
-    baseline: Counters,
+    counters: CounterAccumulator,
     // Which teardown steps are owed (set as start progresses).
     exclusion_pinned: bool,
     core_spawned: bool,
@@ -913,7 +1010,7 @@ impl<P: PlatformOps> TunnelManager<P> {
             gateway: None,
             kill_switch: request.kill_switch,
             proxy_mode: request.proxy_mode,
-            baseline: Counters::default(),
+            counters: CounterAccumulator::default(),
             exclusion_pinned: false,
             core_spawned: false,
             routes_applied: false,
@@ -967,6 +1064,14 @@ impl<P: PlatformOps> TunnelManager<P> {
                     format!("waiting for adapter {TUNNEL_ADAPTER_NAME}"),
                 );
                 self.platform.wait_adapter(t.adapter_wait)?;
+                // Counter baseline BEFORE routes/DNS: traffic
+                // unleashed by the route install belongs to
+                // this session; a stale adapter's lifetime
+                // counters do not. A failed read leaves the
+                // baseline unset (first poll baselines, reports
+                // zero) instead of inventing a zero baseline
+                // that would report the adapter's lifetime.
+                session.counters = CounterAccumulator::with_baseline(self.platform.counters().ok());
                 forward_stage = Stage::ApplyingRoutes;
                 self.record(
                     Stage::ApplyingRoutes,
@@ -980,7 +1085,7 @@ impl<P: PlatformOps> TunnelManager<P> {
                 if request.masque_iran() {
                     forward_stage = Stage::ApplyingIranExclusions;
                     // usque cannot express Iran mode; the helper
-                    // installs aggregated exclusion routes via
+                    // installs exact exclusion routes via
                     // the physical gateway (domain bypass has no
                     // MASQUE expression — see generate_usque).
                     let gateway = session
@@ -988,7 +1093,7 @@ impl<P: PlatformOps> TunnelManager<P> {
                         .ok_or_else(|| HelperError::Platform("physical gateway unknown".into()))?;
                     self.record(
                         Stage::ApplyingIranExclusions,
-                        "MASQUE Iran aggregated exclusion routes",
+                        "MASQUE Iran exact exclusion routes",
                     );
                     self.platform
                         .apply_iran_exclusions(gateway, t.iran_routes)?;
@@ -996,7 +1101,7 @@ impl<P: PlatformOps> TunnelManager<P> {
                 } else if request.iran_mode {
                     self.record(
                         Stage::ApplyingIranExclusions,
-                        "Iran mode inlined in core config; no helper routes",
+                        "Iran mode inlined in core config; core outbounds bound to physical interface, no helper routes",
                     );
                 }
                 forward_stage = Stage::ApplyingDns;
@@ -1014,8 +1119,6 @@ impl<P: PlatformOps> TunnelManager<P> {
                     self.process_filters_installed = true;
                 }
             }
-            // Baseline for counter deltas; absence is not fatal.
-            session.baseline = self.platform.counters().unwrap_or_default();
             Ok(())
         })();
         if let Err(e) = step {
@@ -1451,19 +1554,13 @@ impl<P: PlatformOps> TunnelManager<P> {
     }
 
     pub fn counters(&mut self) -> HelperResult<Counters> {
-        match (&self.session, self.state) {
-            // Proxy mode has no tunnel adapter to read counters from.
+        match (&mut self.session, self.state) {
+            // Proxy mode has no tunnel adapter to read counters
+            // from; the app reads the core's stats API instead.
             (Some(session), TunnelState::Up) if session.proxy_mode => Ok(Counters::default()),
             (Some(session), TunnelState::Up) => {
                 let raw = self.platform.counters()?;
-                Ok(Counters {
-                    download_bytes: raw
-                        .download_bytes
-                        .saturating_sub(session.baseline.download_bytes),
-                    upload_bytes: raw
-                        .upload_bytes
-                        .saturating_sub(session.baseline.upload_bytes),
-                })
+                Ok(session.counters.report(raw))
             }
             _ => Ok(Counters::default()),
         }
@@ -1486,6 +1583,11 @@ mod tests {
         fail_once_at: Rc<RefCell<Option<&'static str>>>,
         core_alive: Rc<RefCell<bool>>,
         prepare_options: Rc<RefCell<Vec<PrepareOptions>>>,
+        /// Scripted raw adapter counters, consumed in order;
+        /// the constant below is used once the script runs out.
+        counter_script: Rc<RefCell<std::collections::VecDeque<Counters>>>,
+        /// Number of initial counter reads that fail.
+        counter_failures: Rc<RefCell<usize>>,
     }
 
     impl Mock {
@@ -1589,10 +1691,18 @@ mod tests {
             self.hit("process_off")
         }
         fn counters(&mut self) -> HelperResult<Counters> {
-            Ok(Counters {
-                download_bytes: 10_000,
-                upload_bytes: 2_000,
-            })
+            if *self.counter_failures.borrow() > 0 {
+                *self.counter_failures.borrow_mut() -= 1;
+                return Err(HelperError::Platform("mock counter read failure".into()));
+            }
+            Ok(self
+                .counter_script
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Counters {
+                    download_bytes: 10_000,
+                    upload_bytes: 2_000,
+                }))
         }
         fn prepare(&mut self, options: PrepareOptions) -> HelperResult<Vec<String>> {
             self.calls.borrow_mut().push("prepare");
@@ -1637,6 +1747,89 @@ mod tests {
         );
         // Counters are deltas from the Up baseline (mock is constant).
         assert_eq!(m.counters().unwrap(), Counters::default());
+    }
+
+    #[test]
+    fn counters_baseline_subtracted_and_adapter_recreation_continues() {
+        let mock = Mock::default();
+        // Baseline read at adapter-up, then polls; the third
+        // poll's raw values restart near zero (adapter
+        // recreated mid-session).
+        mock.counter_script.borrow_mut().extend([
+            Counters {
+                download_bytes: 10_000,
+                upload_bytes: 2_000,
+            },
+            Counters {
+                download_bytes: 15_000,
+                upload_bytes: 2_500,
+            },
+            Counters {
+                download_bytes: 300,
+                upload_bytes: 100,
+            },
+            Counters {
+                download_bytes: 800,
+                upload_bytes: 150,
+            },
+        ]);
+        let mut m = manager(mock);
+        start(&mut m, false, false).unwrap();
+        assert_eq!(
+            m.counters().unwrap(),
+            Counters {
+                download_bytes: 5_000,
+                upload_bytes: 500
+            }
+        );
+        // Recreation: reported bytes are kept as an offset and
+        // the new adapter's raw bytes add on — never frozen at
+        // zero, never decreasing, never recounting the old
+        // adapter's lifetime.
+        assert_eq!(
+            m.counters().unwrap(),
+            Counters {
+                download_bytes: 5_300,
+                upload_bytes: 600
+            }
+        );
+        assert_eq!(
+            m.counters().unwrap(),
+            Counters {
+                download_bytes: 5_800,
+                upload_bytes: 650
+            }
+        );
+    }
+
+    #[test]
+    fn counters_failed_baseline_read_never_reports_adapter_lifetime() {
+        let mock = Mock::default();
+        // The baseline read at start fails; the adapter already
+        // carries 10_000/2_000 lifetime bytes.
+        *mock.counter_failures.borrow_mut() = 1;
+        mock.counter_script.borrow_mut().extend([
+            Counters {
+                download_bytes: 10_000,
+                upload_bytes: 2_000,
+            },
+            Counters {
+                download_bytes: 11_000,
+                upload_bytes: 2_100,
+            },
+        ]);
+        let mut m = manager(mock);
+        start(&mut m, false, false).unwrap();
+        // First successful read baselines and reports zero
+        // instead of the adapter's whole lifetime.
+        assert_eq!(m.counters().unwrap(), Counters::default());
+        assert_eq!(
+            m.counters().unwrap(),
+            Counters {
+                download_bytes: 1_000,
+                upload_bytes: 100
+            }
+        );
     }
 
     #[test]
@@ -1777,6 +1970,7 @@ mod tests {
             fail_once_at: mock.fail_once_at.clone(),
             core_alive: mock.core_alive.clone(),
             prepare_options: mock.prepare_options.clone(),
+            ..Default::default()
         };
         m.platform = failing;
         assert!(start(&mut m, true, false).is_err());
@@ -2136,6 +2330,7 @@ mod tests {
             fail_once_at: mock.fail_once_at.clone(),
             core_alive: mock.core_alive.clone(),
             prepare_options: mock.prepare_options.clone(),
+            ..Default::default()
         };
         assert!(m.resume().is_err());
         assert_eq!(m.state(), TunnelState::Failed);

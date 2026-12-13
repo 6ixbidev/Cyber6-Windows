@@ -12,8 +12,12 @@ Per-machine install (default `C:\Program Files\Cyber6`, admin/UAC
 required — the helper service binary must not be user-writable):
 
 ```
-Cyber6.exe            Tauri UI (mainBinaryName in tauri.conf.json)
-Cyber6Helper.exe      privileged helper, registered as the
+Cyber6.exe            Tauri UI; with --helper-service it IS the
+                      privileged helper (single binary, v1.0.1+)
+WebView2Loader.dll    arch-matched, load-time import of Cyber6.exe
+                      (missing in v1.0.0 x86/ARM64 installers =
+                      silent no-open; bundled for every arch now)
+Cyber6.exe --helper-service      privileged helper, registered as the
                       auto-start Windows service "Cyber6Helper"
                       (display name "Cyber6 Helper", runs as SYSTEM)
 binaries\             pinned cores, all together (wintun.dll and
@@ -33,7 +37,7 @@ runtime\              created by the helper at connect time
 This layout is what the code expects: the helper resolves cores as
 `<helper exe dir>\binaries\<core>.exe`
 (`crates/cyber6-helper/src/windows/platform.rs`), so
-`Cyber6Helper.exe` and `binaries\` must stay side by side.
+`Cyber6.exe --helper-service` and `binaries\` must stay side by side.
 
 Shortcuts: Desktop and Start Menu `Cyber6.lnk` (all users), created
 by the NSIS hooks in `src-tauri/nsis/hooks.nsh`. WebView2: the
@@ -65,8 +69,8 @@ User data (`%APPDATA%\Cyber6\data.json`, profiles/settings) is
   (`RestorePreviousInstallLocation`), preserving user data. Keep
   the template in sync when Tauri is upgraded (diff the generated
   `target/.../nsis/x64/installer.nsi`).
-- **Post-install:** verifies `Cyber6Helper.exe` landed, then
-  `sc.exe create Cyber6Helper binPath= "\"<install dir>\Cyber6Helper.exe\"" start= auto`
+- **Post-install:** verifies `Cyber6.exe` + `WebView2Loader.dll` landed, then
+  `sc.exe create Cyber6Helper binPath= "\"<install dir>\Cyber6.exe\" --helper-service" start= auto`
   (the inner quotes are required because the path contains spaces).
   If the service already exists (1073), `sc.exe config` repoints it
   at the new install dir instead. Then `sc.exe start` and a wait
@@ -102,7 +106,7 @@ connection ever leaves the machine proxying to a dead
 
 There is **no code-signing certificate** for this project, and the
 CI workflow deliberately uses no signing keys or secrets. The
-installer, `Cyber6.exe`, and `Cyber6Helper.exe` are unsigned, so:
+installer, `Cyber6.exe`, and `Cyber6.exe --helper-service` are unsigned, so:
 
 - Windows SmartScreen will show "Windows protected your PC" /
   "Unknown publisher" on first run. To proceed: **More info →
@@ -138,7 +142,7 @@ every archive, hard-fails on mismatch), checks the exact bundle
 file set, and stages the helper to
 `src-tauri\binaries\Cyber6Helper-x86_64-pc-windows-msvc.exe`
 (Tauri `externalBin` sidecar naming; installed as
-`Cyber6Helper.exe`). Without `-RequireHelper` a missing helper is
+`Cyber6.exe --helper-service`). Without `-RequireHelper` a missing helper is
 only a warning (cores-only staging); `tauri build` then fails
 because the sidecar is absent. `scripts/package-cores.sh` is the
 same staging for POSIX shells (Linux-rig verification).

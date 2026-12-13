@@ -39,7 +39,7 @@ esac
 
 # Must stay in sync with bundle.resources in src-tauri/tauri.conf.json.
 CORE_FILES=(xray.exe sing-box.exe usque.exe hev-socks5-tunnel.exe
-            wintun.dll libcronet.dll geoip.dat geosite.dat)
+            wintun.dll libcronet.dll geoip.dat geosite.dat WebView2Loader.dll)
 LICENSE_FILES=(xray-LICENSE.txt sing-box-lx-LICENSE.txt usque-LICENSE.txt
                wintun-LICENSE.txt hev-socks5-tunnel-LICENSE.txt)
 
@@ -71,22 +71,15 @@ for f in "${LICENSE_FILES[@]}"; do
 done
 assert_bundle_file "$MANIFEST" "licenses/cores-manifest.json (resources/cores/manifest.json)"
 
-echo "== Staging Cyber6Helper sidecar =="
-if [ -f "$HELPER_EXE" ]; then
-  assert_bundle_file "$HELPER_EXE" "helper source"
-  mkdir -p "$SIDECAR_DIR"
-  cp -f "$HELPER_EXE" "$SIDECAR"
-  assert_bundle_file "$SIDECAR" "staged sidecar"
-  echo "  Cyber6Helper.exe will install beside Cyber6.exe (service binary)."
-elif [ "$REQUIRE_HELPER" -eq 1 ]; then
-  fail "Cyber6Helper.exe not found at $HELPER_EXE. Build it first: cargo build --release -p cyber6-helper --locked"
-else
-  echo "warning: Cyber6Helper.exe not found at $HELPER_EXE; cores staged only." >&2
-  echo "         Build the helper and re-run with --require-helper before 'tauri build'." >&2
-fi
+# Single binary: Cyber6.exe --helper-service IS the service.
+# No Cyber6Helper.exe sidecar is staged or shipped anymore.
+# WebView2Loader.dll (arch-matched, staged into bin/ by the
+# release build) is a load-time import of Cyber6.exe: without
+# it the installed app silently does nothing on click, which
+# is exactly what the v1.0.0 x86/ARM64 installers did.
 
 echo
 echo "Bundle staging ready. Install layout:"
-echo "  Cyber6.exe, Cyber6Helper.exe"
+echo "  Cyber6.exe (+ WebView2Loader.dll), service = Cyber6.exe --helper-service"
 echo "  binaries/{xray.exe,sing-box.exe,usque.exe,hev-socks5-tunnel.exe,wintun.dll,libcronet.dll,geoip.dat,geosite.dat}"
 echo "  licenses/{*-LICENSE.txt,cores-manifest.json}"

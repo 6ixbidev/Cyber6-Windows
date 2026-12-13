@@ -45,12 +45,22 @@
 //!   auto_route off — helper owns routes). MASQUE: usque
 //!   `nativetun` (adapter name `usque`, wintun.dll beside the exe);
 //!   usque proxy mode is not wired yet and fails honestly.
-//! - MASQUE Iran mode: aggregated exclusion routes from
-//!   `cyber6_core::iran_data::masque_iran_exclusions_aggregated`
-//!   (v4 /16s via the physical gateway/interface, v6 /32s via
+//! - MASQUE Iran mode: exact exclusion routes from
+//!   `cyber6_core::iran_data::iran_exclusions_exact` (full
+//!   Iranian set via the physical gateway/interface, v6 via
 //!   the physical IPv6 default when one exists), installed after
 //!   the split-default routes and removed in teardown. Domain
 //!   bypass has no usque expression (see `generate_usque` docs).
+//! - Core self-exclusion: in TUN mode the Xray/sing-box config
+//!   is rewritten at spawn (`crate::core_bind`) to bind the
+//!   core's own outbounds to the physical interface — the
+//!   Windows equivalent of Android excluding its own package
+//!   from the VPN. Without it, direct/Iran dials and the Iran
+//!   DNS exchange re-enter the TUN by destination route and
+//!   loop. System DNS on the Xray/sing-box adapter is the
+//!   virtual `172.19.0.2` (captured by the core's split DNS;
+//!   no encrypted-DNS auto-upgrade), on the MASQUE adapter a
+//!   real resolver reached through the tunnel.
 //! - Per-process policy: WFP app-id filters via
 //!   [`super::process_filter`] (Xray/MASQUE only; sing-box
 //!   carries `process_name` in-config).
@@ -59,7 +69,7 @@ use super::wide;
 use super::{killswitch, process_filter, system_proxy};
 use crate::manager::{
     HelperError, HelperResult, PlatformOps, Stage, TUNNEL_ADAPTER_NAME, TUNNEL_DNS_V4,
-    TUNNEL_DNS_V6,
+    TUNNEL_DNS_V6, VIRTUAL_DNS_V4, VIRTUAL_DNS_V6,
 };
 use crate::protocol::Counters;
 use crate::route_plan::{
@@ -75,7 +85,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid, ConvertInterfaceIndexToLuid,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid,
     ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
     DeleteIpForwardEntry2, FreeMibTable, GetIfEntry2, GetIpForwardTable2, InitializeIpForwardEntry,
     SetInterfaceDnsSettings, SetIpForwardEntry2, DNS_INTERFACE_SETTINGS,
@@ -113,6 +123,10 @@ pub struct WindowsPlatform {
     companion_config_path: Option<PathBuf>,
     /// Adapter the active engine creates (`Cyber6`, or `usque`).
     adapter_name: &'static str,
+    /// Engine of the active/last spawn (DNS choice at
+    /// `apply_dns`: virtual for core-captured DNS, real for
+    /// MASQUE).
+    engine: Option<Engine>,
     /// Requesting client's user SID (pipe impersonation), for
     /// system-proxy writes into that user's hive.
     client_sid: Option<String>,
@@ -133,6 +147,7 @@ impl WindowsPlatform {
             config_path: None,
             companion_config_path: None,
             adapter_name: TUNNEL_ADAPTER_NAME,
+            engine: None,
             client_sid: None,
             physical: None,
         }
@@ -233,20 +248,6 @@ pub(crate) fn adapter_iface(name: &str) -> HelperResult<Iface> {
         if status != 0 {
             return Err(HelperError::Platform(format!(
                 "adapter {name} has no interface index (Win32 error {status})"
-            )));
-        }
-        Ok(Iface { luid, index })
-    }
-}
-
-pub(crate) fn iface_by_index(index: u32) -> HelperResult<Iface> {
-    // SAFETY: luid is a valid out-pointer.
-    unsafe {
-        let mut luid: NET_LUID_LH = std::mem::zeroed();
-        let status = ConvertInterfaceIndexToLuid(index, &mut luid);
-        if status != 0 {
-            return Err(HelperError::Platform(format!(
-                "interface index {index} not found (Win32 error {status})"
             )));
         }
         Ok(Iface { luid, index })
@@ -570,6 +571,23 @@ pub(crate) fn delete_matching_raw(
     }
 }
 
+/// Flush the Windows DNS client resolver cache (the same
+/// cache `ipconfig /flushdns` clears). Best-effort: the
+/// export is undocumented but long-stable in dnsapi.dll;
+/// failure only means cached answers live out their TTL.
+#[link(name = "dnsapi")]
+extern "system" {
+    fn DnsFlushResolverCache() -> i32;
+}
+
+pub(crate) fn flush_dns_cache() {
+    // SAFETY: no arguments, no pointers; the call only asks
+    // the DNS client service to drop its cache.
+    unsafe {
+        let _ = DnsFlushResolverCache();
+    }
+}
+
 /// Set (or, with an empty list, clear back to DHCP) the static
 /// DNS servers of one stack on `iface`.
 pub(crate) fn set_dns(iface: Iface, servers: &[&str], ipv6: bool) -> HelperResult<()> {
@@ -702,6 +720,42 @@ impl PlatformOps for WindowsPlatform {
             "usque"
         } else {
             TUNNEL_ADAPTER_NAME
+        };
+        self.engine = Some(engine);
+        // TUN mode: bind the core's own outbounds to the
+        // physical interface (see `crate::core_bind` — without
+        // it, direct/Iran dials and the Iran DNS exchange loop
+        // back into the TUN by destination route). The manager
+        // resolved the physical gateway before spawn, so the
+        // interface is cached; its alias comes from adapter
+        // enumeration by IPv4 interface index. Failing here is
+        // honest: an unbound core would connect and then
+        // silently blackhole every direct destination.
+        let bound_config;
+        let config_json = if !proxy_mode && engine != Engine::Usque {
+            let physical = self.physical.ok_or_else(|| {
+                HelperError::Platform(
+                    "physical interface unknown at core spawn; cannot bind core outbounds"
+                        .into(),
+                )
+            })?;
+            let alias = super::cleanup::enumerate_adapters()
+                .into_iter()
+                .find(|a| a.interface_index == physical.iface.index)
+                .map(|a| a.name)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    HelperError::Platform(format!(
+                        "physical interface (index {}) has no adapter alias; \
+                         cannot bind core outbounds",
+                        physical.iface.index
+                    ))
+                })?;
+            bound_config = crate::core_bind::bind_core_to_interface(engine, config_json, &alias)
+                .map_err(HelperError::Platform)?;
+            &bound_config
+        } else {
+            config_json
         };
         let runtime_dir = Self::exe_dir()?.join("runtime");
         std::fs::create_dir_all(&runtime_dir)
@@ -936,11 +990,26 @@ impl PlatformOps for WindowsPlatform {
 
     fn apply_dns(&mut self, _timeout: Duration) -> HelperResult<()> {
         let iface = self.tunnel_iface()?;
-        set_dns(iface, &TUNNEL_DNS_V4, false)?;
+        // Xray/sing-box capture port-53 into their split DNS,
+        // so the adapter resolver is the virtual address (no
+        // encrypted-DNS auto-upgrade bypass). MASQUE has no
+        // capture: real resolvers through the tunnel. See the
+        // constants in `crate::manager`.
+        let (v4, v6): (&[&str], &str) = match self.engine {
+            Some(Engine::Usque) => (&TUNNEL_DNS_V4, TUNNEL_DNS_V6),
+            _ => (&VIRTUAL_DNS_V4, VIRTUAL_DNS_V6),
+        };
+        set_dns(iface, v4, false)?;
         // IPv6 DNS best-effort: adapter may have no IPv6 stack bound.
-        if let Err(e) = set_dns(iface, &[TUNNEL_DNS_V6], true) {
+        if let Err(e) = set_dns(iface, &[v6], true) {
             eprintln!("Cyber6Helper: IPv6 tunnel DNS not applied: {e}");
         }
+        // Drop answers cached under the pre-tunnel resolver
+        // (filtered/block-page replies for foreign names, or
+        // foreign CDN answers for domestic ones): they would
+        // otherwise outlive the DNS switch by their TTL and
+        // present as "some sites don't open" while connected.
+        flush_dns_cache();
         Ok(())
     }
 
@@ -960,7 +1029,12 @@ impl PlatformOps for WindowsPlatform {
         if let Err(e) = set_dns(iface, &[], true) {
             eprintln!("Cyber6Helper: IPv6 DNS restore: {e}");
         }
-        set_dns(iface, &[], false)
+        let result = set_dns(iface, &[], false);
+        // Symmetric with apply: tunnel-era answers (split-DNS
+        // domestic replies, DoH foreign replies) must not
+        // outlive the tunnel under the restored resolver.
+        flush_dns_cache();
+        result
     }
 
     fn engage_kill_switch(&mut self) -> HelperResult<()> {
@@ -997,7 +1071,7 @@ impl PlatformOps for WindowsPlatform {
             ));
         };
         let physical = self.physical_iface(gw)?;
-        let (v4_routes, v6_routes) = cyber6_core::iran_data::masque_iran_exclusions_aggregated();
+        let (v4_routes, v6_routes) = cyber6_core::iran_data::iran_exclusions_exact();
         let (v4_specs, v4_invalid) = exclusion_specs(&v4_routes, IpAddr::V4(gw));
         if v4_invalid > 0 {
             return Err(HelperError::Platform(format!(
@@ -1015,7 +1089,7 @@ impl PlatformOps for WindowsPlatform {
                 crate::cleanup::is_own_adapter(&a.name)
                     || crate::cleanup::is_foreign_tunnel_adapter(a)
             })
-            .map(|a| a.interface_index)
+            .map(|a| a.interface_index_v6)
             .collect();
         let v6_table = forward_table(false)?;
         let v6_summaries: Vec<ForwardRow> = v6_table
@@ -1030,7 +1104,19 @@ impl PlatformOps for WindowsPlatform {
                     "MASQUE Iran exclusions: {v6_invalid} invalid IPv6 route(s); nothing installed"
                 )));
             }
-            let iface6 = iface_by_index(default6.interface_index)?;
+            let iface6 = v6_table
+                .iter()
+                .find(|(row, _)| *row == default6)
+                .map(|(_, raw)| Iface {
+                    luid: raw.InterfaceLuid,
+                    index: raw.InterfaceIndex,
+                })
+                .ok_or_else(|| {
+                    HelperError::Platform(
+                        "physical IPv6 default route vanished during Iran exclusion install"
+                            .into(),
+                    )
+                })?;
             plan.extend(v6_specs.into_iter().map(|spec| (spec, iface6)));
         }
 
@@ -1078,13 +1164,20 @@ impl PlatformOps for WindowsPlatform {
     }
 
     fn remove_iran_exclusions(&mut self, gateway: IpAddr, timeout: Duration) -> HelperResult<()> {
-        // Best-effort removal of the full aggregated set by table
-        // scan; absent routes are the desired end state. Every
-        // family is attempted; the first failure is returned for
-        // the manager's teardown log (never masks a connect
-        // error — teardown errors are logged, not returned).
+        // Best-effort removal of the full exclusion set by table
+        // scan; absent routes are the desired end state. The
+        // wanted set is the exact set this build installs UNION
+        // the legacy aggregated set an older build may have
+        // left behind. Every family is attempted; the first
+        // failure is returned for the manager's teardown log
+        // (never masks a connect error — teardown errors are
+        // logged, not returned).
         let deadline = Instant::now() + timeout;
-        let (v4_routes, v6_routes) = cyber6_core::iran_data::masque_iran_exclusions_aggregated();
+        let (mut v4_routes, mut v6_routes) = cyber6_core::iran_data::iran_exclusions_exact();
+        let (legacy_v4, legacy_v6) =
+            cyber6_core::iran_data::masque_iran_exclusions_aggregated();
+        v4_routes.extend(legacy_v4);
+        v6_routes.extend(legacy_v6);
         let mut first_err: Option<HelperError> = None;
 
         if let IpAddr::V4(gw) = gateway {
@@ -1101,16 +1194,29 @@ impl PlatformOps for WindowsPlatform {
             }
         }
 
-        let tunnel_index = self.tunnel_iface().ok().map(|iface| iface.index);
+        // Match the tunnel adapter by LUID, not index: IPv6
+        // rows carry IPv6-stack indexes, so the alias-resolved
+        // (IPv4) index never matched and tunnel-side rows were
+        // not excluded from the scan.
+        let tunnel_luid = self
+            .tunnel_iface()
+            .ok()
+            .map(|iface| unsafe { iface.luid.Value });
         let wanted6: HashSet<(IpAddr, u8)> = v6_routes
             .iter()
             .filter_map(|route| crate::route_plan::parse_cidr(route).ok())
             .collect();
-        if let Err(e) = delete_matching(false, deadline, "MASQUE Iran IPv6 removal", |row| {
-            Some(row.interface_index) != tunnel_index
-                && !row.next_hop.is_unspecified()
-                && wanted6.contains(&(row.destination, row.prefix_len))
-        }) {
+        if let Err(e) = delete_matching_raw(
+            false,
+            deadline,
+            "MASQUE Iran IPv6 removal",
+            |row, raw| {
+                // SAFETY: Value arm of the LUID union.
+                Some(unsafe { raw.InterfaceLuid.Value }) != tunnel_luid
+                    && !row.next_hop.is_unspecified()
+                    && wanted6.contains(&(row.destination, row.prefix_len))
+            },
+        ) {
             first_err.get_or_insert(e);
         }
 
@@ -1143,6 +1249,17 @@ impl PlatformOps for WindowsPlatform {
     }
 
     fn counters(&mut self) -> HelperResult<Counters> {
+        // The TUN adapter (`Cyber6` for hev/sing-box, `usque`
+        // for MASQUE), never the physical NIC. Direction is the
+        // OS stack's view of the virtual adapter, which is the
+        // user's view: packets the stack transmits INTO the
+        // tunnel (OutOctets, Wintun send ring) are upload;
+        // packets the core injects back through the adapter
+        // (InOctets, Wintun receive ring) are download. These
+        // are L3 wire bytes of everything routed into the TUN
+        // (including traffic the core then routes direct), so
+        // the app uses them for health/MASQUE only and reads
+        // core stats for Xray/sing-box cards + usage.
         let iface = self.tunnel_iface()?;
         // SAFETY: MIB_IF_ROW2 is a plain C struct; zeroed plus
         // InterfaceLuid is its documented input, and GetIfEntry2

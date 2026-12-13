@@ -11,19 +11,9 @@ on:
       body:
         required: false
         type: string
-      body_fa:
-        required: false
-        type: string
       url:
         required: true
         type: string
-      universal_url:
-        required: false
-        type: string
-      platform:
-        required: false
-        type: string
-        default: Android
 
 jobs:
   telegram:
@@ -34,55 +24,49 @@ jobs:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           RELEASE_NAME: ${{ github.event.release.name || inputs.name }}
           RELEASE_BODY: ${{ github.event.release.body || inputs.body }}
-          RELEASE_BODY_FA: ${{ inputs.body_fa }}
           RELEASE_URL: ${{ github.event.release.html_url || inputs.url }}
-          UNIVERSAL_URL: ${{ inputs.universal_url }}
-          PLATFORM: ${{ inputs.platform || 'Android' }}
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import html, json, os, re, urllib.request
+          import html, json, os, urllib.request
 
           repo = os.environ["REPO"]
-          platform = os.environ.get("PLATFORM") or "Android"
-          name = os.environ["RELEASE_NAME"]
-          title = name if platform in name else f"{name.replace('Cyber6', 'Cyber6 ' + platform, 1)}"
+          title = os.environ["RELEASE_NAME"]
           url = os.environ["RELEASE_URL"]
-          universal = os.environ.get("UNIVERSAL_URL", "")
-          if not universal:
-              tag = url.rstrip("/").split("/")[-1]
-              universal = f"https://github.com/{repo}/releases/download/{tag}/Cyber6-{tag}-universal.apk"
+          tag = url.rstrip("/").split("/")[-1]
+          download = f"https://github.com/{repo}/releases/download/{tag}/Cyber6-Windows-{tag}-Setup-x64.exe"
+          body = os.environ.get("RELEASE_BODY", "")
 
-          def bullets(body):
-              out = []
-              for line in (body or "").splitlines():
-                  line = line.strip()
-                  if line.lower().startswith("downloads"):
-                      break
-                  if line.startswith("- "):
-                      out.append("• " + line[2:].strip())
+          def bullets(section_start, section_end=None):
+              out, active = [], False
+              for line in body.splitlines():
+                  s = line.strip()
+                  if s.startswith("## "):
+                      active = section_start in s
+                      continue
+                  if active and s.startswith("- "):
+                      out.append("• " + s[2:].strip())
               return out
 
-          en = bullets(os.environ.get("RELEASE_BODY", ""))
-          fa = bullets(os.environ.get("RELEASE_BODY_FA", "")) or en
+          en = bullets("What's new")
+          fa = bullets("تغییرات") or en
 
           def caption(lang):
               if lang == "en":
                   lines = [f"<b>{html.escape(title)}</b>", "", "What's new:"]
                   lines += [html.escape(b) for b in en]
-                  lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
-                            f'<a href="{universal}">Download Universal</a>',
+                  lines += ["", "Windows 10/11 · x64 / x86 / ARM64",
+                            f'<a href="{download}">Download x64</a>',
                             f'<a href="https://github.com/{repo}">GitHub Project</a>',
-                            '<a href="https://github.com/6ixbidev">GitHub 6ixbidev</a>',
-                            ]
+                            '<a href="https://github.com/6ixbidev">GitHub 6ixbidev</a>']
               else:
-                  lines = [f"<b>{html.escape(title)}</b>", "", "تغییرات این نسخه:"]
+                  lines = [f"<b>{html.escape(title)}</b>", "", "تغییرات:"]
                   lines += [html.escape(b) for b in fa]
-                  lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱",
-                            f'<a href="{universal}">دانلود نسخه Universal</a>',
-                            f'<a href="https://github.com/{repo}">گیت‌هاب پروژه</a>',
+                  lines += ["", "ویندوز ۱۰/۱۱ · x64 / x86 / ARM64",
+                            f'<a href="{download}">دانلود x64</a>',
+                            f'<a href="https://github.com/{repo}">پروژه در گیت‌هاب</a>',
                             '<a href="https://github.com/6ixbidev">گیت‌هاب 6ixbidev</a>',
-                            ]
+                            "", "#Cyber6 #Windows"]
               return "\n".join(lines)[:1024]
 
           photo = f"https://raw.githubusercontent.com/{repo}/main/.github/cyber6-logo.png"
@@ -101,7 +85,7 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   print(lang, resp.status)
           PY
-      - name: Send release files via local Bot API server
+      - name: Send release files as one album via local Bot API server
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -111,10 +95,9 @@ jobs:
         run: |
           if [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
             echo "TELEGRAM_API_ID/API_HASH secrets not set; skipping file upload"
-            exit 0
+            exit 1
           fi
           TAG="${RELEASE_URL##*/}"
-          case "$REPO" in *Windows*) PLATFORM=Windows;; *) PLATFORM=Android;; esac
           docker run -d --name tgapi -p 8081:8081 \
             -e TELEGRAM_API_ID="$API_ID" -e TELEGRAM_API_HASH="$API_HASH" \
             aiogram/telegram-bot-api:latest --local
@@ -122,12 +105,18 @@ jobs:
             curl -s "http://localhost:8081/bot$BOT_TOKEN/getMe" | grep -q '"ok":true' && break
             sleep 2
           done
-          ASSETS=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "import json,sys; [print(a['name'], a['browser_download_url']) for a in json.load(sys.stdin)['assets'] if a['name'].endswith(('.apk','.exe'))]")
+          ASSETS=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "
+          import json,sys
+          order={'x64':0,'x86':1,'arm64':2}
+          assets=[a for a in json.load(sys.stdin)['assets'] if a['name'].endswith('.exe')]
+          assets.sort(key=lambda a: next((v for k,v in order.items() if k in a['name']), 9))
+          [print(a['name'], a['browser_download_url']) for a in assets]")
+          echo "$ASSETS"
           i=0; MEDIA='['; ARGS=()
           while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
             if [ $i -eq 0 ]; then
-              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For $PLATFORM\"}"
+              MEDIA="$MEDIA{\"type\":\"document\",\"media\":\"attach://file$i\",\"caption\":\"Cyber6 $TAG For Windows\"}"
             else
               MEDIA="$MEDIA,{\"type\":\"document\",\"media\":\"attach://file$i\"}"
             fi
@@ -135,5 +124,6 @@ jobs:
             i=$((i+1))
           done <<< "$ASSETS"
           MEDIA="$MEDIA]"
+          echo "Sending $i files as one media group: Cyber6 $TAG For Windows"
           curl -f -F chat_id=@the6ixbiprojects -F media="$MEDIA" "${ARGS[@]}" \
             "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"

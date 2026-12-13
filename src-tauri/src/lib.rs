@@ -19,7 +19,7 @@ use cyber6_core::scanner::{self, Probe, ScanCandidate, ScanHit};
 use cyber6_core::smart;
 use cyber6_core::speedtest::{self, CurlStream, SpeedResult, TransportKind};
 use cyber6_core::storage;
-use cyber6_core::usage::{CounterTracker, UsageSession};
+use cyber6_core::usage::{parse_clash_connections, parse_xray_stats, CounterTracker, UsageSession};
 use cyber6_core::{GenOptions, Mode};
 use cyber6_helper::protocol::{Command, Request, Response, TunnelState, PROTOCOL_VERSION};
 use serde::Serialize;
@@ -30,7 +30,145 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
 
+mod app_picker;
 mod net;
+
+// ---------------------------------------------------------------------
+// Startup diagnostics: a GUI-subsystem app that dies before its
+// window appears must never fail silently (v1.0.0 field report:
+// clicking did nothing). Every stage is appended to
+// %APPDATA%\Cyber6\startup.log, panics are logged AND shown in a
+// native dialog, and no helper/network work runs before the
+// window is shown.
+// ---------------------------------------------------------------------
+
+pub fn startup_log_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("Cyber6").join("startup.log");
+        }
+    }
+    std::env::temp_dir().join("Cyber6-startup.log")
+}
+
+pub fn startup_log(message: &str) {
+    use std::io::Write;
+    let path = startup_log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Keep the log bounded: rotate at ~256 KiB.
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 256 * 1024 {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(
+            f,
+            "[{:02}:{:02}:{:02} UTC pid={}] {}",
+            (secs / 3600) % 24,
+            (secs / 60) % 60,
+            secs % 60,
+            std::process::id(),
+            message
+        );
+    }
+}
+
+#[cfg(windows)]
+pub fn show_fatal_dialog(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let text = wide(&format!(
+        "{message}\n\nDetails were written to:\n{}",
+        startup_log_path().display()
+    ));
+    let title = wide("Cyber6 failed to start");
+    // SAFETY: NUL-terminated UTF-16 buffers outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_fatal_dialog(message: &str) {
+    eprintln!("Cyber6 failed to start: {message}");
+}
+
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = format!("PANIC: {info}");
+            startup_log(&msg);
+            previous(info);
+            // Only the UI process shows a dialog; the service
+            // (SYSTEM, session 0) must never block on one.
+            let service = std::env::args().any(|a| a == "--helper-service");
+            if !service {
+                show_fatal_dialog(&format!("Cyber6 hit an internal error.\n\n{msg}"));
+            }
+        }));
+    });
+}
+
+/// Single-binary dual mode: Cyber6.exe is both the UI and, with
+/// `--helper-service`, the privileged Windows service (no
+/// separate Cyber6Helper.exe ships anymore). Returns Some(exit
+/// code) when a helper mode was requested.
+pub fn run_helper_mode() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.iter().any(|a| a == "--helper-service") {
+        "service"
+    } else if args.iter().any(|a| a == "--install-service") {
+        "install"
+    } else if args.iter().any(|a| a == "--helper-console") {
+        "console"
+    } else {
+        return None;
+    };
+    install_panic_hook();
+    startup_log(&format!(
+        "helper mode start: {mode} v{}",
+        env!("CARGO_PKG_VERSION")
+    ));
+    #[cfg(windows)]
+    {
+        let result = match mode {
+            "install" => cyber6_helper::windows::service::install_service(),
+            "console" => cyber6_helper::windows::service::run_console(),
+            _ => cyber6_helper::windows::service::run_service(),
+        };
+        match result {
+            Ok(()) => Some(0),
+            Err(e) => {
+                startup_log(&format!("helper mode {mode} failed: {e}"));
+                if mode == "install" {
+                    show_fatal_dialog(&format!("Cyber6 helper service install failed:\n{e}"));
+                }
+                Some(1)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        startup_log("helper mode unsupported on this platform");
+        Some(1)
+    }
+}
 
 struct ConnInfo {
     state: ConnState,
@@ -93,11 +231,20 @@ struct ConnInfo {
     /// Last network/operator-change recovery trigger (cooldown
     /// so a flapping link cannot rescan in a loop).
     last_network_change_at: Option<Instant>,
+    /// Core stats API failure already logged for this session
+    /// (cards/usage freeze honestly instead of mixing in TUN
+    /// adapter bytes, which are a different accounting).
+    core_counters_failed: bool,
 }
 
 /// One in-progress usage session being recorded incrementally.
 struct ActiveUsage {
     family: Family,
+    /// Engine of the session being recorded. Counter-source
+    /// selection must use THIS, not `conn.profile_id`: during a
+    /// switch the claim has already overwritten profile_id with
+    /// the target while the old core is still the one counting.
+    engine: Engine,
     profile_id: Option<String>,
     tracker: CounterTracker,
     started_ms: i64,
@@ -132,6 +279,7 @@ impl Default for ConnInfo {
             recoveries_done: 0,
             last_recovery_at: None,
             last_network_change_at: None,
+            core_counters_failed: false,
         }
     }
 }
@@ -263,14 +411,31 @@ fn set_conn_state(conn: &mut ConnInfo, new_state: ConnState, stage: &str) {
 }
 
 // ---------------------------------------------------------------------
-// Traffic usage recording (v0.2.7). Root cause of "data usage
-// doesn't work": the usage model existed but NOTHING ever
-// recorded into it. Now every counter sample (helper adapter
-// counters in TUN mode, core stats API in proxy mode) feeds a
+// Traffic usage recording. Every counter sample feeds a
 // CounterTracker; deltas fold into today's per-family bucket
 // incrementally (persisted throttled + on finalize), so hero
 // cards, usage chart and persisted history always agree and a
-// crash loses at most the last poll interval.
+// crash loses at most the 15 s persist throttle window.
+//
+// Counter source per engine (one source per session, never
+// mixed — mixing accountings double-counts):
+// - Xray (TUN and proxy): the core's `proxy` OUTBOUND stats,
+//   exactly like Android's /debug/vars reader. Only bytes that
+//   actually egress through the proxy node count: Iran/custom
+//   direct traffic, blocked QUIC and the DNS module are
+//   excluded, while TUN traffic (hev -> SOCKS), Share VPN
+//   clients and the app's own SOCKS probes are included once.
+//   The TUN adapter counters used before counted direct
+//   traffic as VPN usage and missed Share VPN entirely.
+// - sing-box (WireGuard/HY2/TUIC, TUN and proxy): clash_api
+//   totals, like Android's libbox status totals. Includes
+//   direct-routed connections (the API exposes no per-outbound
+//   cumulative), includes Share VPN, excludes TUN headers.
+// - MASQUE/usque: TUN adapter counters from the helper (usque
+//   has no stats API); Iran exclusions bypass the adapter, so
+//   this is proxied traffic only.
+// The helper TUN counters still drive the download-health
+// rule in TUN mode (movement, not accounting).
 // ---------------------------------------------------------------------
 
 fn usage_now_ms() -> i64 {
@@ -304,6 +469,7 @@ fn begin_usage(state: &AppState, profile: &Profile) {
     let mut conn = state.conn.lock().expect("conn lock");
     conn.usage = Some(ActiveUsage {
         family: profile.family,
+        engine: profile.engine(),
         profile_id: Some(profile.id.clone()),
         tracker: CounterTracker::new(),
         started_ms: usage_now_ms(),
@@ -311,6 +477,7 @@ fn begin_usage(state: &AppState, profile: &Profile) {
     });
     conn.download_bytes = 0;
     conn.upload_bytes = 0;
+    conn.core_counters_failed = false;
 }
 
 /// Feed one session-cumulative counter sample: fold the delta
@@ -320,8 +487,12 @@ fn record_usage_sample(state: &AppState, download: u64, upload: u64, force_persi
     let (family, delta, persist_due) = {
         let mut conn = state.conn.lock().expect("conn lock");
         let Some(active) = conn.usage.as_mut() else {
-            conn.download_bytes = download;
-            conn.upload_bytes = upload;
+            // No recording session (reopen sync: helper session
+            // the app did not start, family unknown). Mirror
+            // the counters onto the cards monotonically — a
+            // stale sample must not move them backwards.
+            conn.download_bytes = conn.download_bytes.max(download);
+            conn.upload_bytes = conn.upload_bytes.max(upload);
             return;
         };
         let delta = active.tracker.feed(download, upload);
@@ -390,11 +561,15 @@ fn finalize_usage(state: &AppState, final_counters: Option<(u64, u64)>) {
     }
 }
 
-/// Proxy-mode counters from the core's loopback stats API.
-/// Xray: `xray api statsquery` (StatsService) summing inbound
-/// downlink/uplink. sing-box: clash_api `/connections`
-/// downloadTotal/uploadTotal. MASQUE has no proxy mode.
-fn fetch_proxy_counters(engine: Engine, api_port: u16) -> Option<(u64, u64)> {
+/// Session counters from the core's loopback stats API (both
+/// TUN and proxy mode). Xray: `xray api statsquery`
+/// (StatsService) `proxy` outbound uplink/downlink. sing-box:
+/// clash_api `/connections` downloadTotal/uploadTotal. MASQUE
+/// has no stats API (`None`; the helper TUN counters are its
+/// source). A failed/unparseable read is `None`, never zero:
+/// zero would look like a counter reset and freeze the cards
+/// at a fake value.
+fn fetch_core_counters(engine: Engine, api_port: u16) -> Option<(u64, u64)> {
     match engine {
         Engine::Xray => {
             let xray = core_paths().xray?;
@@ -408,78 +583,158 @@ fn fetch_proxy_counters(engine: Engine, api_port: u16) -> Option<(u64, u64)> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
             cyber6_core::process::hide_console(&mut cmd);
-            let out = cmd.output().ok()?;
-            parse_xray_stats(&String::from_utf8_lossy(&out.stdout))
+            // Bounded wait: this runs every status poll, so a
+            // hung statsquery must not pile up blocking tasks
+            // behind it. Output is a few KB of counters, far
+            // under the pipe buffer, so reading after exit
+            // cannot deadlock.
+            let mut child = cmd.spawn().ok()?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            };
+            if !status.success() {
+                return None;
+            }
+            use std::io::Read;
+            let mut stdout = String::new();
+            child.stdout.take()?.read_to_string(&mut stdout).ok()?;
+            parse_xray_stats(&stdout)
         }
         Engine::SingBox => {
             use std::io::{Read, Write};
-            let mut stream = std::net::TcpStream::connect(("127.0.0.1", api_port)).ok()?;
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], api_port));
+            let mut stream =
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
             stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .ok()?;
             stream
                 .write_all(b"GET /connections HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
                 .ok()?;
             let mut body = String::new();
             stream.read_to_string(&mut body).ok()?;
-            let json_start = body.find('{')?;
-            let value: serde_json::Value = serde_json::from_str(&body[json_start..]).ok()?;
-            Some((
-                value.get("downloadTotal")?.as_u64()?,
-                value.get("uploadTotal")?.as_u64()?,
-            ))
+            parse_clash_connections(&body)
         }
         Engine::Usque => None,
     }
 }
 
-/// Sum `inbound>>>*>>>traffic>>>downlink/uplink` from
-/// `xray api statsquery` JSON output.
-fn parse_xray_stats(text: &str) -> Option<(u64, u64)> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let stats = value.get("stat")?.as_array()?;
-    let (mut down, mut up) = (0u64, 0u64);
-    for entry in stats {
-        let name = entry.get("name")?.as_str()?;
-        if !name.starts_with("inbound>>>") || name.starts_with("inbound>>>api>>>") {
-            continue;
-        }
-        let bytes = entry
-            .get("value")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-            .unwrap_or(0);
-        if name.ends_with(">>>traffic>>>downlink") {
-            down = down.saturating_add(bytes);
-        } else if name.ends_with(">>>traffic>>>uplink") {
-            up = up.saturating_add(bytes);
-        }
+/// Engine whose counters the live session must read: the
+/// recording session's engine first (switch-safe, see
+/// [`ActiveUsage::engine`]), else the connected profile's.
+fn session_engine(state: &AppState) -> Option<Engine> {
+    let (active_engine, profile_id) = {
+        let conn = state.conn.lock().expect("conn lock");
+        (
+            conn.usage.as_ref().map(|u| u.engine),
+            conn.profile_id.clone(),
+        )
+    };
+    if let Some(engine) = active_engine {
+        return Some(engine);
     }
-    Some((down, up))
+    let data = state.data.lock().expect("state lock");
+    profile_id
+        .as_ref()
+        .and_then(|id| data.profiles.iter().find(|p| &p.id == id))
+        .map(|p| p.engine())
+}
+
+/// One session-cumulative counter sample from the session's
+/// single source (core stats for Xray/sing-box in both modes,
+/// helper TUN counters for MASQUE / unknown reopen sessions).
+/// Used for the live poll, the Smart health probe and the
+/// final sample before teardown, so they can never disagree
+/// about what a byte is.
+async fn fetch_session_counters(state: &AppState) -> Option<(u64, u64)> {
+    let api_port = state.conn.lock().expect("conn lock").api_port;
+    match session_engine(state) {
+        Some(engine @ (Engine::Xray | Engine::SingBox)) => {
+            tauri::async_runtime::spawn_blocking(move || fetch_core_counters(engine, api_port))
+                .await
+                .ok()
+                .flatten()
+        }
+        _ => match helper_call_async(Command::TrafficCounters).await {
+            Ok(r) if r.ok => r.counters.map(|c| (c.download_bytes, c.upload_bytes)),
+            _ => None,
+        },
+    }
 }
 
 /// Best-effort final counter sample before teardown, so the
 /// last poll interval is not lost from usage history.
 async fn fetch_final_counters(state: &AppState) -> Option<(u64, u64)> {
-    let (proxy_mode, api_port, profile_id) = {
+    fetch_session_counters(state).await
+}
+
+/// Record one live poll sample, generation-guarded: a poll
+/// that was in flight across a disconnect/switch must never
+/// feed the old session's cumulative counters into the new
+/// session's tracker (that inflated the new session by the
+/// old one's whole total). `tun_counters` is the helper sample
+/// the TUN poll already fetched; it is the recording source
+/// only for MASQUE/unknown sessions — Xray/sing-box read their
+/// core stats here, and a failed core read records nothing
+/// (logged once per session) rather than mixing TUN bytes in.
+async fn record_live_sample(state: &AppState, generation: u64, tun_counters: Option<(u64, u64)>) {
+    let current = |state: &AppState| {
         let conn = state.conn.lock().expect("conn lock");
-        (conn.proxy_mode, conn.api_port, conn.profile_id.clone())
+        conn.generation == generation && conn.state == ConnState::Connected
     };
-    if proxy_mode {
-        let engine = {
-            let data = state.data.lock().expect("state lock");
-            profile_id
-                .as_ref()
-                .and_then(|id| data.profiles.iter().find(|p| &p.id == id))
-                .map(|p| p.engine())
-        }?;
-        return tauri::async_runtime::spawn_blocking(move || {
-            fetch_proxy_counters(engine, api_port)
-        })
-        .await
-        .ok()
-        .flatten();
+    if !current(state) {
+        return;
     }
-    match helper_call_async(Command::TrafficCounters).await {
-        Ok(r) if r.ok => r.counters.map(|c| (c.download_bytes, c.upload_bytes)),
-        _ => None,
+    match session_engine(state) {
+        Some(engine @ (Engine::Xray | Engine::SingBox)) => {
+            let api_port = state.conn.lock().expect("conn lock").api_port;
+            let sample =
+                tauri::async_runtime::spawn_blocking(move || fetch_core_counters(engine, api_port))
+                    .await
+                    .ok()
+                    .flatten();
+            match sample {
+                Some((down, up)) => {
+                    if current(state) {
+                        record_usage_sample(state, down, up, false);
+                    }
+                }
+                None => {
+                    let mut conn = state.conn.lock().expect("conn lock");
+                    if conn.generation == generation && !conn.core_counters_failed {
+                        conn.core_counters_failed = true;
+                        drop(conn);
+                        log_stage(format!(
+                            "traffic: {engine:?} core stats unavailable; \
+                             cards/usage frozen at last sample (no TUN fallback)"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some((down, up)) = tun_counters {
+                if current(state) {
+                    record_usage_sample(state, down, up, false);
+                }
+            } else if let Some((down, up)) = fetch_session_counters(state).await {
+                if current(state) {
+                    record_usage_sample(state, down, up, false);
+                }
+            }
+        }
     }
 }
 
@@ -709,25 +964,14 @@ async fn helper_status() -> HelperStatus {
     }
 }
 
-/// Path of Cyber6Helper.exe beside the app exe (portable layout).
+/// Single-binary: the helper service IS this exe, relaunched
+/// with `--helper-service`. No Cyber6Helper.exe exists anymore.
 fn helper_exe_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate app exe: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| "app exe has no parent directory".to_string())?;
-    let candidate = dir.join("Cyber6Helper.exe");
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        Err(format!(
-            "Cyber6Helper.exe not found beside the app ({})",
-            candidate.display()
-        ))
-    }
+    std::env::current_exe().map_err(|e| format!("cannot locate app exe: {e}"))
 }
 
 /// Elevated one-click install+start of the helper service via UAC
-/// (ShellExecuteExW "runas" -> Cyber6Helper.exe --install-service,
+/// (ShellExecuteExW "runas" -> Cyber6.exe --install-service,
 /// hidden window, wait for exit). Re-registers a stale service
 /// pointing at an old folder to the current path. No CMD, no
 /// manual sc.exe steps for the user.
@@ -1339,6 +1583,7 @@ fn build_start_command_reusing(
         http_port,
         api_port,
         iran_mode: settings.iran_mode,
+        block_ads: settings.block_ads,
         routing_rules: settings.routing_rules.clone(),
         dns: String::new(),
         share_lan: settings.share_vpn,
@@ -2374,6 +2619,11 @@ async fn recovery_run(
                         .to_string(),
                 );
             }
+            // Close the dead session's usage with a final
+            // sample before the first candidate dial replaces
+            // its core (begin_usage would finalize it blind).
+            let final_counters = fetch_final_counters(state).await;
+            finalize_usage(state, final_counters);
             let mut last_error = String::new();
             for (attempt, (ms, id)) in ranked.iter().enumerate() {
                 if owner_cancelled(state, generation) {
@@ -2393,6 +2643,8 @@ async fn recovery_run(
                             return Ok(());
                         }
                         Ok(false) => {
+                            let final_counters = fetch_final_counters(state).await;
+                            finalize_usage(state, final_counters);
                             force_stop_helper(
                                 state,
                                 "recovery candidate health failure",
@@ -2426,8 +2678,10 @@ async fn recovery_run(
                     profile.family
                 ),
             });
-            // Scanner probes must egress direct: tear the dead
-            // tunnel down first.
+            // Close the dead session's usage first, then tear
+            // it down: scanner probes must egress direct.
+            let final_counters = fetch_final_counters(state).await;
+            finalize_usage(state, final_counters);
             force_stop_helper(state, "recovery rescan teardown", Some(generation)).await;
             if owner_cancelled(state, generation) {
                 return Err("cancelled".to_string());
@@ -2636,18 +2890,9 @@ async fn connection_status(
         return Ok(ConnStatus::from(&*conn));
     }
     if proxy_mode {
-        // Proxy mode: counters from the core stats API (Xray
-        // StatsService / sing-box clash_api); health rule stays
-        // TUN-only. Usage + hero cards record the same sample.
-        if let Some((down, up)) = fetch_final_counters(&state).await {
-            let current = {
-                let conn = state.conn.lock().expect("conn lock");
-                conn.generation == generation && conn.state == ConnState::Connected
-            };
-            if current {
-                record_usage_sample(&state, down, up, false);
-            }
-        }
+        // Proxy mode: counters from the core stats API; the
+        // download-health rule stays TUN-only.
+        record_live_sample(&state, generation, None).await;
         let conn = state.conn.lock().expect("conn lock");
         return Ok(ConnStatus::from(&*conn));
     }
@@ -2663,29 +2908,40 @@ async fn connection_status(
                     "connection failed: helper reports tunnel state {:?}",
                     response.state
                 ));
-                let mut conn = state.conn.lock().expect("conn lock");
-                if conn.generation == generation && conn.state == ConnState::Connected {
-                    conn.generation += 1;
-                    conn.health = None;
-                    conn.last_error = Some(format!(
-                        "tunnel dropped (helper state {:?})",
-                        response.state
-                    ));
-                    set_conn_state(
-                        &mut conn,
-                        ConnState::Failed,
-                        "helper reports tunnel down; connectable",
-                    );
+                let transitioned = {
+                    let mut conn = state.conn.lock().expect("conn lock");
+                    if conn.generation == generation && conn.state == ConnState::Connected {
+                        conn.generation += 1;
+                        conn.health = None;
+                        conn.last_error = Some(format!(
+                            "tunnel dropped (helper state {:?})",
+                            response.state
+                        ));
+                        set_conn_state(
+                            &mut conn,
+                            ConnState::Failed,
+                            "helper reports tunnel down; connectable",
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if transitioned {
+                    // Close the usage session now; leaving it
+                    // open folded its totals into whatever
+                    // session connected next.
+                    finalize_usage(&state, None);
                 }
+                let conn = state.conn.lock().expect("conn lock");
                 return Ok(ConnStatus::from(&*conn));
             }
+            // TUN adapter counters drive ONLY the health rule
+            // here; cards/usage record from the session's own
+            // source (core stats / MASQUE TUN) in
+            // record_live_sample. Generation is checked before
+            // anything is recorded.
             let counters = response.counters.unwrap_or_default();
-            record_usage_sample(
-                &state,
-                counters.download_bytes,
-                counters.upload_bytes,
-                false,
-            );
             let healthy = {
                 let mut conn = state.conn.lock().expect("conn lock");
                 if conn.generation != generation || conn.state != ConnState::Connected {
@@ -2698,6 +2954,12 @@ async fn connection_status(
                     None => true,
                 }
             };
+            record_live_sample(
+                &state,
+                generation,
+                Some((counters.download_bytes, counters.upload_bytes)),
+            )
+            .await;
             if !healthy {
                 // Idle-but-alive guard (v0.2.9): a frozen counter
                 // alone no longer red-fails. Probe inside the
@@ -2879,6 +3141,7 @@ async fn connection_status(
                 );
                 conn.generation
             };
+            finalize_usage(&state, None);
             let stopped = force_stop_helper(&state, "status failure", Some(fail_gen)).await;
             let mut conn = state.conn.lock().expect("conn lock");
             if !stopped && conn.generation == fail_gen {
@@ -4314,9 +4577,15 @@ fn cancel_ping(state: State<'_, AppState>) {
 /// candidate, not a red Connection Failed for the user — tear
 /// it down and dial the next ranked candidate. Probes the
 /// download-health rule's first window (10 KB / 10 s), accepting
-/// early on real download. Proxy mode has no counters and is
-/// accepted as-is (documented limit). Returns Ok(true) healthy,
-/// Ok(false) dead candidate, Err("cancelled").
+/// early on real download. Judged on the session counter
+/// source (Xray `proxy` outbound / sing-box clash totals), so
+/// direct-routed Iran traffic can no longer false-pass a dead
+/// node the way TUN adapter counters did; every sample is
+/// recorded into usage, so a failed candidate's real bytes
+/// are not lost either. Proxy mode is accepted as-is (no
+/// TUN traffic is generated for it to judge). Returns
+/// Ok(true) healthy, Ok(false) dead candidate,
+/// Err("cancelled").
 async fn smart_health_probe(
     state: &AppState,
     generation: u64,
@@ -4329,7 +4598,7 @@ async fn smart_health_probe(
         .unwrap_or(false);
     if proxy_mode {
         log_stage(format!(
-            "smart: candidate {attempt} health probe skipped (proxy mode, no counters)"
+            "smart: candidate {attempt} health probe skipped (proxy mode)"
         ));
         return Ok(true);
     }
@@ -4343,56 +4612,47 @@ async fn smart_health_probe(
             return Err("cancelled".to_string());
         }
         let elapsed = started.elapsed().as_secs();
-        match helper_call_async(Command::TrafficCounters).await {
-            Ok(response) if response.ok && response.state == Some(TunnelState::Up) => {
-                let counters = response.counters.unwrap_or_default();
-                if !tracker.sample(elapsed, counters.download_bytes) {
+        match fetch_session_counters(state).await {
+            Some((down, up)) => {
+                if gen_is_current(state, generation) {
+                    record_usage_sample(state, down, up, false);
+                }
+                if !tracker.sample(elapsed, down) {
                     log_stage(format!(
                         "smart: candidate {attempt} health-check failed \
-                         (download {} bytes in {elapsed}s); falling back to next candidate",
-                        counters.download_bytes
+                         (proxied download {down} bytes in {elapsed}s); \
+                         falling back to next candidate"
                     ));
                     return Ok(false);
                 }
                 if tracker.saw_real_download() {
                     log_stage(format!(
                         "smart: candidate {attempt} health-check passed \
-                         (download {} bytes in {elapsed}s)",
-                        counters.download_bytes
+                         (proxied download {down} bytes in {elapsed}s)"
                     ));
                     // Re-anchor the session health tracker so
                     // the status poll judges from now, not from
-                    // before the probe window.
+                    // before the probe window. Cards already
+                    // mirror the usage tracker totals via
+                    // record_usage_sample — never overwrite them
+                    // with a raw sample here.
                     let mut conn = state.conn.lock().expect("conn lock");
                     if conn.generation == generation {
                         conn.started_at = Some(Instant::now());
                         conn.health = Some(HealthTracker::new(0));
-                        conn.download_bytes = counters.download_bytes;
-                        conn.upload_bytes = counters.upload_bytes;
                     }
                     return Ok(true);
                 }
             }
-            Ok(response) => {
+            None => {
                 log_stage(format!(
-                    "smart: candidate {attempt} health-check failed \
-                     (helper state {:?}); falling back to next candidate",
-                    response.state
-                ));
-                return Ok(false);
-            }
-            Err(e) => {
-                log_stage(format!(
-                    "smart: candidate {attempt} health-check counters failed ({e}); \
+                    "smart: candidate {attempt} health-check counters unavailable; \
                      falling back to next candidate"
                 ));
                 return Ok(false);
             }
         }
         if elapsed >= 10 {
-            // Tracker sample at >=10s above already judged;
-            // reaching here means counters kept erroring in a
-            // way handled above. Bound the probe regardless.
             return Ok(false);
         }
         tokio_sleep_100ms().await;
@@ -4537,9 +4797,12 @@ async fn smart_owner(
                     return Ok(status);
                 }
                 Ok(false) => {
-                    // Dead candidate: tear down fully, then the
-                    // next ranked candidate — never immediate
-                    // red fail while candidates remain.
+                    // Dead candidate: record its final bytes,
+                    // tear down fully, then the next ranked
+                    // candidate — never immediate red fail
+                    // while candidates remain.
+                    let final_counters = fetch_final_counters(state).await;
+                    finalize_usage(state, final_counters);
                     force_stop_helper(state, "smart candidate health failure", Some(generation))
                         .await;
                     last_error = "smart candidate failed download health check".to_string();
@@ -4556,8 +4819,10 @@ async fn smart_owner(
                     }
                 }
                 Err(e) => {
-                    // Cancelled during probe: tear the candidate
-                    // down and land blue.
+                    // Cancelled during probe: record its final
+                    // bytes, tear the candidate down, land blue.
+                    let final_counters = fetch_final_counters(state).await;
+                    finalize_usage(state, final_counters);
                     force_stop_helper(state, "smart probe cancel", Some(generation)).await;
                     return Err(e);
                 }
@@ -5552,6 +5817,18 @@ async fn switch_owner(state: &AppState, generation: u64, id: &str) -> Result<Con
             }
         };
     hang_up_ras_connections();
+    // Previous profile for a possible rollback: the claim has
+    // already overwritten conn.profile_id with the target, so
+    // the recording session is the only place it survives.
+    let (previous_profile, previous_proxy_mode) = {
+        let conn = state.conn.lock().expect("conn lock");
+        let previous_id = conn.usage.as_ref().and_then(|u| u.profile_id.clone());
+        let previous = previous_id.and_then(|pid| {
+            let data = state.data.lock().expect("state lock");
+            data.profiles.iter().find(|p| p.id == pid).cloned()
+        });
+        (previous, conn.proxy_mode)
+    };
     let final_counters = fetch_final_counters(state).await;
     finalize_usage(state, final_counters);
     if let Err(e) = ensure_helper().await {
@@ -5577,26 +5854,40 @@ async fn switch_owner(state: &AppState, generation: u64, id: &str) -> Result<Con
             .error
             .unwrap_or_else(|| "switch failed".to_string());
         log_stage(format!("switch failed: {message}"));
-        let rollback_tracker = {
-            let pid = state.conn.lock().expect("conn lock").profile_id.clone();
-            health_for_profile(state, pid.as_deref())
-        };
-        let mut conn = state.conn.lock().expect("conn lock");
-        if conn.generation == generation {
-            if response.state == Some(TunnelState::Up) {
-                // Rollback succeeded: previous profile is
-                // connected again. Showing Failed would be a
-                // lie and the next connect would collide with
-                // the live session.
+        if response.state == Some(TunnelState::Up) {
+            // Rollback succeeded: previous profile is connected
+            // again on a fresh core. Showing Failed would be a
+            // lie and the next connect would collide with the
+            // live session — and usage recording must restart
+            // for the rollback session (it was finalized above;
+            // without this its whole traffic was missing from
+            // the usage chart while the cards kept counting).
+            if let Some(previous) = &previous_profile {
+                begin_usage(state, previous);
+            }
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation {
+                if let Some(previous) = &previous_profile {
+                    conn.profile_id = Some(previous.id.clone());
+                    conn.health = Some(HealthTracker::for_family(0, previous.family));
+                }
+                conn.proxy_mode = previous_proxy_mode;
+                if let Some((socks, http, api)) = reuse_ports {
+                    conn.socks_port = socks;
+                    conn.http_port = http;
+                    conn.api_port = api;
+                }
                 conn.started_at = Some(Instant::now());
-                conn.health = Some(rollback_tracker);
                 conn.status_errors = 0;
                 set_conn_state(
                     &mut conn,
                     ConnState::Connected,
                     "switch rollback restored previous profile",
                 );
-            } else {
+            }
+        } else {
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation {
                 conn.last_error = Some(message.clone());
                 set_conn_state(&mut conn, ConnState::Failed, "switch failed; connectable");
             }
@@ -5742,12 +6033,53 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
+    startup_log(&format!(
+        "ui start v{} exe={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "?".into())
+    ));
+    let result = std::panic::catch_unwind(run_inner);
+    match result {
+        Ok(()) => startup_log("ui exit: clean"),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            startup_log(&format!("ui exit: panic caught at top level: {msg}"));
+            // Panic hook already showed the dialog.
+        }
+    }
+}
+
+fn run_inner() {
     tauri::Builder::default()
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .expect("app data dir must resolve");
+            startup_log("setup: begin");
+            // Window FIRST: nothing (helper repair, cleanup,
+            // network watcher) may run before it is visible.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+                startup_log("setup: main window shown");
+            } else {
+                startup_log("setup: WARNING main window not found");
+            }
+            let data_dir = match app.path().app_data_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    startup_log(&format!("setup: app_data_dir failed ({e}); using startup log dir"));
+                    startup_log_path()
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(std::env::temp_dir)
+                }
+            };
             let data_path = data_dir.join("data.json");
             let mut data = storage::load(&data_path).unwrap_or_else(|_| storage::default_data());
             // Android rule: Share VPN never survives a full close /
@@ -5813,8 +6145,12 @@ pub fn run() {
                     }
                 });
             }
-            build_tray(app)?;
+            if let Err(e) = build_tray(app) {
+                // Tray failure must never take the window down.
+                startup_log(&format!("setup: tray build failed (non-fatal): {e}"));
+            }
             spawn_network_watcher(app.handle().clone());
+            startup_log("setup: done");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -5865,10 +6201,18 @@ pub fn run() {
             helper_status,
             install_helper,
             get_stage_log,
-            clear_stage_log
+            clear_stage_log,
+            app_picker::pick_tunnel_apps,
+            app_picker::app_icon
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Cyber6")
+        .unwrap_or_else(|e| {
+            startup_log(&format!("tauri build failed: {e}"));
+            show_fatal_dialog(&format!(
+                "Cyber6 could not create its window.\n\n{e}\n\n                 If this keeps happening, reinstall Cyber6 and make sure                  the Microsoft Edge WebView2 Runtime is installed."
+            ));
+            std::process::exit(1);
+        })
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 // Full close: Share VPN off completely (Android rule).

@@ -51,14 +51,23 @@ impl BytePair {
 ///
 /// Contract: the counters fed in are cumulative *since the
 /// tunnel came up* — the helper baseline-subtracts its interface
-/// counters and the cores' stats start at zero on core start —
-/// so the first sample's delta is the full value, not zero
-/// (treating it as a baseline would silently drop everything
-/// transferred before the first poll). A decrease in either
-/// direction means that counter reset (core restart / counter
-/// wrap), so that direction's delta is the current value;
-/// directions are judged independently. Session totals saturate
-/// instead of wrapping. One tracker per tunnel session: create
+/// counters (and re-baselines internally if the adapter is
+/// recreated, so its reported counters never decrease) and the
+/// cores' stats start at zero on core start — so the first
+/// sample's delta is the full value, not zero (treating it as a
+/// baseline would silently drop everything transferred before
+/// the first poll). Within one session a source therefore never
+/// legitimately decreases: a lower sample is a stale /
+/// out-of-order poll (overlapping status polls resolving late)
+/// or a partial stats read, NOT a reset. It contributes a zero
+/// delta and the high-water mark is kept, so the next in-order
+/// sample counts only the bytes past the mark. (The previous
+/// "decrease = reset, count the full value" rule double-counted
+/// the whole session whenever an older poll landed after a
+/// newer one.) A genuinely new core/adapter session always
+/// starts a fresh tracker via connect/switch/resume. Directions
+/// are judged independently. Session totals saturate instead of
+/// wrapping. One tracker per tunnel session: create
 /// (or [`reset`](CounterTracker::reset)) it on connect and on
 /// every server/family switch, feed it each poll, fold each
 /// returned delta into [`UsageData::record_daily`], and use
@@ -78,8 +87,9 @@ impl CounterTracker {
 
     /// Feed the latest session-cumulative counters; returns the
     /// delta since the previous sample (full value on the first
-    /// sample, current value for a direction whose counter
-    /// decreased) and adds it to the session totals.
+    /// sample, zero for a direction whose counter decreased —
+    /// a stale/out-of-order sample, see the type docs) and adds
+    /// it to the session totals.
     pub fn feed(&mut self, download_bytes: u64, upload_bytes: u64) -> BytePair {
         let delta = match self.last {
             None => BytePair {
@@ -91,9 +101,18 @@ impl CounterTracker {
                 upload_bytes: counter_delta(prev.upload_bytes, upload_bytes),
             },
         };
-        self.last = Some(BytePair {
-            download_bytes,
-            upload_bytes,
+        // High-water mark per direction: a stale sample must not
+        // lower the baseline, or the next in-order sample would
+        // recount the bytes between the two.
+        self.last = Some(match self.last {
+            None => BytePair {
+                download_bytes,
+                upload_bytes,
+            },
+            Some(prev) => BytePair {
+                download_bytes: prev.download_bytes.max(download_bytes),
+                upload_bytes: prev.upload_bytes.max(upload_bytes),
+            },
         });
         self.session_totals.add(delta);
         delta
@@ -117,13 +136,68 @@ impl CounterTracker {
 }
 
 fn counter_delta(previous: u64, current: u64) -> u64 {
-    if current >= previous {
-        current - previous
-    } else {
-        // Counter reset/wrap: everything now showing was
-        // transferred since the reset.
-        current
+    // A decrease is a stale/out-of-order or partial sample
+    // within this session (sources are monotonic per session;
+    // see the type docs), never new traffic.
+    current.saturating_sub(previous)
+}
+
+/// Parse `xray api statsquery` JSON into (download, upload) of
+/// the `proxy` outbound ONLY. Summing inbounds (the old code)
+/// counted direct/block/DNS-module traffic as VPN usage and
+/// could double-count: app DNS appears on `socks-in` and again
+/// as the DNS module's internal queries. Outbound `proxy`
+/// uplink = bytes sent to the node (user upload), downlink =
+/// bytes received from it (user download) — Android parity.
+/// A valid response with no proxy counters yet (no proxied
+/// traffic so far; Xray omits zero counters) is `(0, 0)`, not
+/// an error. Malformed entries are skipped, not fatal to the
+/// whole sample.
+pub fn parse_xray_stats(text: &str) -> Option<(u64, u64)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let Some(stats) = value.get("stat") else {
+        // protojson omits an empty repeated field entirely.
+        return if value.is_object() {
+            Some((0, 0))
+        } else {
+            None
+        };
+    };
+    let stats = stats.as_array()?;
+    let (mut down, mut up) = (0u64, 0u64);
+    for entry in stats {
+        let Some(name) = entry.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let bytes = entry
+            .get("value")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        match name {
+            "outbound>>>proxy>>>traffic>>>downlink" => {
+                down = down.saturating_add(bytes);
+            }
+            "outbound>>>proxy>>>traffic>>>uplink" => {
+                up = up.saturating_add(bytes);
+            }
+            _ => {}
+        }
     }
+    Some((down, up))
+}
+
+/// Parse a sing-box clash_api `/connections` HTTP response into
+/// (downloadTotal, uploadTotal): cumulative payload bytes since
+/// core start, download = received from destinations, upload =
+/// sent to them. Missing/negative fields are `None` (a broken
+/// read), never zero.
+pub fn parse_clash_connections(body: &str) -> Option<(u64, u64)> {
+    let json_start = body.find('{')?;
+    let value: serde_json::Value = serde_json::from_str(&body[json_start..]).ok()?;
+    Some((
+        value.get("downloadTotal")?.as_u64()?,
+        value.get("uploadTotal")?.as_u64()?,
+    ))
 }
 
 /// Connect-timer clock (pure, epoch-millis based).
@@ -744,40 +818,53 @@ mod tests {
     }
 
     #[test]
-    fn counter_tracker_reset_and_per_direction_decrease() {
+    fn counter_tracker_stale_sample_never_double_counts() {
         let mut tracker = CounterTracker::new();
         tracker.feed(5_000, 500);
-        // Download counter reset (core restart) while upload kept
-        // counting: directions are judged independently.
+        // An older poll landing after a newer one (download
+        // behind the high-water mark, upload ahead): the stale
+        // direction contributes nothing, the fresh direction
+        // counts its real delta. The old "decrease = reset"
+        // rule added the full 200 again here.
         assert_eq!(
             tracker.feed(200, 600),
             BytePair {
-                download_bytes: 200,
+                download_bytes: 0,
                 upload_bytes: 100
             }
         );
+        // Still below the download high-water mark: nothing
+        // recounts until the counter passes 5_000 again.
         assert_eq!(
             tracker.feed(350, 650),
             BytePair {
-                download_bytes: 150,
+                download_bytes: 0,
                 upload_bytes: 50
             }
         );
-        // Both reset to zero: no delta, then counting resumes.
-        assert!(tracker.feed(0, 0).is_zero());
         assert_eq!(
-            tracker.feed(10, 1),
+            tracker.feed(5_100, 650),
             BytePair {
-                download_bytes: 10,
-                upload_bytes: 1
+                download_bytes: 100,
+                upload_bytes: 0
             }
         );
+        // A zeroed/partial read is stale too, not a new session.
+        assert!(tracker.feed(0, 0).is_zero());
+        assert!(tracker.feed(10, 1).is_zero());
         assert_eq!(
             tracker.session_totals(),
             BytePair {
-                download_bytes: 5_360,
-                upload_bytes: 651
+                download_bytes: 5_100,
+                upload_bytes: 650
             }
+        );
+        assert_eq!(
+            tracker.last(),
+            Some(BytePair {
+                download_bytes: 5_100,
+                upload_bytes: 650
+            })
         );
         // Explicit reset (switch): next sample counts in full.
         tracker.reset();
@@ -805,16 +892,8 @@ mod tests {
         assert_eq!(delta.upload_bytes, 0);
         assert_eq!(tracker.session_totals().download_bytes, u64::MAX);
         assert_eq!(tracker.session_totals().total(), u64::MAX);
-        // A reset after the ceiling still yields its delta and
-        // the totals stay saturated.
-        let delta = tracker.feed(5, 7);
-        assert_eq!(
-            delta,
-            BytePair {
-                download_bytes: 5,
-                upload_bytes: 7
-            }
-        );
+        // A stale sample after the ceiling adds nothing.
+        assert!(tracker.feed(5, 7).is_zero());
         assert_eq!(tracker.session_totals().download_bytes, u64::MAX);
         assert_eq!(tracker.session_totals().upload_bytes, u64::MAX);
     }
@@ -970,5 +1049,63 @@ mod tests {
         assert!(!clock.is_running());
         assert_eq!(clock.started_at_ms(), None);
         assert_eq!(clock.elapsed_secs(999_999), 0);
+    }
+
+    #[test]
+    fn xray_stats_count_proxy_outbound_only() {
+        // Inbound sums (the old code) counted direct/block/DNS
+        // traffic and double-counted app DNS (socks-in + the
+        // DNS module's internal queries). Only the proxy
+        // outbound is VPN usage; uplink = upload, downlink =
+        // download.
+        let body = r#"{"stat":[
+        {"name":"inbound>>>socks-in>>>traffic>>>uplink","value":"9000"},
+        {"name":"inbound>>>socks-in>>>traffic>>>downlink","value":"99000"},
+        {"name":"inbound>>>http-in>>>traffic>>>uplink","value":"100"},
+        {"name":"inbound>>>dns-module>>>traffic>>>uplink","value":"500"},
+        {"name":"inbound>>>api>>>traffic>>>downlink","value":"700"},
+        {"name":"outbound>>>direct>>>traffic>>>uplink","value":"8000"},
+        {"name":"outbound>>>direct>>>traffic>>>downlink","value":"88000"},
+        {"name":"outbound>>>block>>>traffic>>>uplink","value":"60"},
+        {"name":"outbound>>>dns-out>>>traffic>>>downlink","value":"400"},
+        {"name":"outbound>>>proxy>>>traffic>>>uplink","value":"1234"},
+        {"name":"outbound>>>proxy>>>traffic>>>downlink","value":"56789"},
+        {"name":"user>>>someone>>>traffic>>>downlink","value":"56789"}
+    ]}"#;
+        assert_eq!(parse_xray_stats(body), Some((56_789, 1_234)));
+    }
+
+    #[test]
+    fn xray_stats_empty_and_malformed() {
+        // No proxied traffic yet: Xray omits zero counters /
+        // the whole stat field. That is (0, 0), not an error.
+        assert_eq!(parse_xray_stats("{}"), Some((0, 0)));
+        assert_eq!(parse_xray_stats(r#"{"stat":[]}"#), Some((0, 0)));
+        // Numeric values and one malformed entry among good
+        // ones: the good counters still count.
+        let body = r#"{"stat":[
+        {"value":"5"},
+        {"name":"outbound>>>proxy>>>traffic>>>downlink","value":42},
+        {"name":"outbound>>>proxy>>>traffic>>>uplink","value":"7"}
+    ]}"#;
+        assert_eq!(parse_xray_stats(body), Some((42, 7)));
+        // Garbage is a failed read, never fake zero.
+        assert_eq!(parse_xray_stats(""), None);
+        assert_eq!(parse_xray_stats("not json"), None);
+        assert_eq!(parse_xray_stats(r#"{"stat":42}"#), None);
+    }
+
+    #[test]
+    fn clash_connections_totals_direction_and_validation() {
+        let body = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n\
+        {\"downloadTotal\": 56789, \"uploadTotal\": 1234, \"connections\": []}";
+        assert_eq!(parse_clash_connections(body), Some((56_789, 1_234)));
+        // Missing or negative totals are a broken read, not 0.
+        assert_eq!(parse_clash_connections(r#"{"downloadTotal": 5}"#), None);
+        assert_eq!(
+            parse_clash_connections(r#"{"downloadTotal": -5, "uploadTotal": 1}"#),
+            None
+        );
+        assert_eq!(parse_clash_connections("no json here"), None);
     }
 }

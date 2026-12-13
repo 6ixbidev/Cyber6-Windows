@@ -48,7 +48,7 @@ if (-not $HelperExe) {
 # Must stay in sync with bundle.resources in src-tauri\tauri.conf.json.
 $CoreFiles = @(
     'xray.exe', 'sing-box.exe', 'usque.exe', 'hev-socks5-tunnel.exe',
-    'wintun.dll', 'libcronet.dll', 'geoip.dat', 'geosite.dat'
+    'wintun.dll', 'libcronet.dll', 'geoip.dat', 'geosite.dat', 'WebView2Loader.dll'
 )
 $LicenseFiles = @(
     'xray-LICENSE.txt', 'sing-box-lx-LICENSE.txt', 'usque-LICENSE.txt',
@@ -84,21 +84,12 @@ foreach ($file in $LicenseFiles) {
 }
 Assert-BundleFile $ManifestPath 'licenses\cores-manifest.json (resources\cores\manifest.json)'
 
-Write-Host '== Staging Cyber6Helper sidecar =='
-if (Test-Path $HelperExe) {
-    Assert-BundleFile $HelperExe 'helper source'
-    New-Item -ItemType Directory -Force -Path $SidecarDir | Out-Null
-    Copy-Item -Force $HelperExe $SidecarPath
-    Assert-BundleFile $SidecarPath 'staged sidecar'
-    Write-Host "  Cyber6Helper.exe will install beside Cyber6.exe (service binary)."
-} elseif ($RequireHelper) {
-    throw "Cyber6Helper.exe not found at $HelperExe. Build it first: cargo build --release -p cyber6-helper --locked"
-} else {
-    Write-Warning "Cyber6Helper.exe not found at $HelperExe; cores staged only. Build the helper and re-run with -RequireHelper before 'tauri build'."
-}
+# Single binary: Cyber6.exe --helper-service IS the service.
+# WebView2Loader.dll must be staged arch-matched into bin\ by
+# the release build; it is a load-time import of Cyber6.exe.
 
 Write-Host ''
 Write-Host 'Bundle staging ready. Install layout:'
-Write-Host '  Cyber6.exe, Cyber6Helper.exe'
+Write-Host '  Cyber6.exe (+ WebView2Loader.dll), service = Cyber6.exe --helper-service'
 Write-Host '  binaries\{xray.exe,sing-box.exe,usque.exe,hev-socks5-tunnel.exe,wintun.dll,libcronet.dll,geoip.dat,geosite.dat}'
 Write-Host '  licenses\{*-LICENSE.txt,cores-manifest.json}'

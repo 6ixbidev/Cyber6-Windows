@@ -44,8 +44,10 @@ use cyber6_core::models::{RouteAction, RouteKind, RoutingRule};
 
 /// Cap on process rules per session (filter-count sanity).
 pub const MAX_PROCESS_RULES: usize = 64;
-/// Windows MAX_PATH-ish cap for a rule value.
-pub const MAX_PROCESS_LEN: usize = 260;
+/// Cap for a rule value: generous enough for long Windows
+/// paths picked in File Explorer (matches cyber6-core's
+/// `validate_process_value`).
+pub const MAX_PROCESS_LEN: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
@@ -124,9 +126,27 @@ pub fn basename(value: &str) -> &str {
     value.rsplit(['\\', '/']).next().unwrap_or(value)
 }
 
-/// Validate + plan: deduplicates identical rules
-/// (case-insensitive process), rejects the same process with
-/// two different actions. Order is first-seen.
+/// Same-app test for two rule values, case-insensitive:
+/// identical values, or a bare name against a path with that
+/// basename (the name matches that exe wherever it lives).
+/// Two paths with the same basename in different folders are
+/// different apps (distinct WFP app-ids).
+fn same_app(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (is_path(a), is_path(b)) {
+        (false, true) => a.eq_ignore_ascii_case(basename(b)),
+        (true, false) => basename(a).eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Validate + plan: deduplicates same-app rules
+/// (case-insensitive; a path wins over a bare name for the
+/// same app, since it also covers future launches), rejects
+/// the same app with two different actions. Order is
+/// first-seen.
 pub fn plan(rules: &[RoutingRule]) -> Result<Vec<PlannedFilter>, ProcessPolicyError> {
     if rules.len() > MAX_PROCESS_RULES {
         return Err(ProcessPolicyError::TooManyRules { len: rules.len() });
@@ -137,12 +157,12 @@ pub fn plan(rules: &[RoutingRule]) -> Result<Vec<PlannedFilter>, ProcessPolicyEr
             return Err(ProcessPolicyError::NotProcessRule);
         }
         let process = validate_process_value(&rule.value)?;
-        if let Some(existing) = out
-            .iter()
-            .find(|f| f.process.eq_ignore_ascii_case(&process))
-        {
+        if let Some(existing) = out.iter_mut().find(|f| same_app(&f.process, &process)) {
             if existing.action != rule.action {
                 return Err(ProcessPolicyError::ConflictingRules(process));
+            }
+            if is_path(&process) && !is_path(&existing.process) {
+                existing.process = process;
             }
             continue;
         }
@@ -225,6 +245,29 @@ mod tests {
         assert!(matches!(
             plan(&many),
             Err(ProcessPolicyError::TooManyRules { .. })
+        ));
+    }
+
+    #[test]
+    fn plan_name_and_path_same_app_dedupe_path_wins() {
+        // Bare name + picked path for the same exe, same action:
+        // one filter, and the path (future launches) wins.
+        let planned = plan(&[
+            rule("game.exe", RouteAction::Proxy),
+            rule(r"C:\Games\GAME.EXE", RouteAction::Proxy),
+            rule(r"D:\Other\game.exe", RouteAction::Proxy),
+        ])
+        .unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].process, r"C:\Games\GAME.EXE");
+        assert_eq!(planned[1].process, r"D:\Other\game.exe");
+        // Same app, different actions: conflict, not a silent pick.
+        assert!(matches!(
+            plan(&[
+                rule("game.exe", RouteAction::Direct),
+                rule(r"C:\Games\game.exe", RouteAction::Proxy),
+            ]),
+            Err(ProcessPolicyError::ConflictingRules(_))
         ));
     }
 }

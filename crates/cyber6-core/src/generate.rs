@@ -21,7 +21,8 @@
 //! `MasqueProfile.kt`), notably: SOCKS inbound 10808 fronting
 //! tun2socks in TUN mode, HTTP inbound 8080 added in proxy mode,
 //! sniffing, DNS capture to `dns-out` / hijack-dns, the UDP/443
-//! (QUIC) reject/block ahead of user rules, custom routing rules
+//! (QUIC) reject/block below custom/Iran rules (proxy-bound
+//! QUIC only; direct and WireGuard QUIC pass), custom routing rules
 //! in list order above the Iran-mode preset (route and DNS
 //! halves), the Iranian resolver 217.218.127.127 scoped to
 //! Iranian domains with `finalQuery`, a plain-DNS bootstrap entry
@@ -52,7 +53,8 @@
 //! - Per-process tunnel ([`ProcessSelection`], Android per-app
 //!   ALL / ONLY_SELECTED / EXCEPT_SELECTED) and
 //!   `RouteKind::Process` rules are emitted for sing-box
-//!   (`process_name` — the core sees the originating process, so
+//!   (`process_name` / `process_path` — the core sees the
+//!   originating process, so
 //!   this is real routing). Xray (tun2socks -> SOCKS) and usque
 //!   (nativetun) never see the originating process, so their
 //!   generators reject process policy; callers must first run
@@ -73,6 +75,7 @@
 //! keys. Callers must write it to a private temp file for the
 //! core process and never log it.
 
+use crate::adblock;
 use crate::iran_data;
 use crate::models::{Profile, Protocol, RouteAction, RouteKind, RoutingRule, TlsFragmentMode};
 use serde::{Deserialize, Serialize};
@@ -103,8 +106,11 @@ pub enum Mode {
 }
 
 /// Per-process tunnel selection (Windows equivalent of Android
-/// per-app tunnel `PerAppMode`). Process *names* (basenames such
-/// as `chrome.exe`), matching sing-box `process_name`.
+/// per-app tunnel `PerAppMode`). Entries are process *names*
+/// (basenames such as `chrome.exe`, sing-box `process_name`) or
+/// full exe *paths* picked in File Explorer (sing-box
+/// `process_path`; helper WFP app-id directly, so they also
+/// cover future launches of an app that is not running yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum ProcessSelectionMode {
@@ -128,15 +134,20 @@ pub struct ProcessSelection {
 }
 
 impl ProcessSelection {
-    /// Trimmed, deduplicated (case-insensitive) names; validation
-    /// errors on any malformed name instead of silently dropping
-    /// it (a dropped name would silently change routing).
+    /// Trimmed, deduplicated entries (see
+    /// [`process_entries_duplicate`]: case-insensitive, and a
+    /// bare name duplicates a path with the same basename —
+    /// keeping both would double-match; two paths with the
+    /// same basename in different folders stay distinct).
+    /// Validation errors on any malformed entry instead of
+    /// silently dropping it (a dropped entry would silently
+    /// change routing).
     pub fn cleaned(&self) -> Result<Vec<String>, String> {
         let mut out: Vec<String> = Vec::new();
         for raw in &self.processes {
-            let name = validate_process_name(raw)?;
-            if !out.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                out.push(name);
+            let entry = validate_process_value(raw)?;
+            if !out.iter().any(|n| process_entries_duplicate(n, &entry)) {
+                out.push(entry);
             }
         }
         Ok(out)
@@ -175,9 +186,7 @@ impl ProcessSelection {
 }
 
 /// A process basename: non-empty, no path separators, wildcards,
-/// quotes or control characters, at most 255 chars. Full paths
-/// are a helper-protocol concern (WFP app-id needs a path); the
-/// generator deals in names only, like sing-box `process_name`.
+/// quotes or control characters, at most 255 chars.
 pub fn validate_process_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty()
@@ -189,6 +198,60 @@ pub fn validate_process_name(raw: &str) -> Result<String, String> {
         return Err(format!("invalid process name: {raw:?}"));
     }
     Ok(name.to_string())
+}
+
+/// True when the entry carries a directory part (full exe path
+/// from the File Explorer picker) rather than a bare basename.
+pub fn is_process_path(value: &str) -> bool {
+    value.contains('\\') || value.contains('/')
+}
+
+/// Basename of a process entry (`C:\\Games\\game.exe` ->
+/// `game.exe`; a bare name is its own basename).
+pub fn process_basename(value: &str) -> &str {
+    value.rsplit(['\\', '/']).next().unwrap_or(value)
+}
+
+/// One selection/rule entry: a bare basename or a full exe
+/// path. Paths get the same junk rejection as names (wildcards,
+/// quotes, control characters, empty/`.`/`..` basename) with a
+/// length cap generous enough for long Windows paths; the
+/// helper applies the identical cap (`MAX_PROCESS_LEN`).
+pub fn validate_process_value(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if !is_process_path(value) {
+        return validate_process_name(value);
+    }
+    let basename = process_basename(value);
+    if value.len() > 1024
+        || basename.is_empty()
+        || basename == "."
+        || basename == ".."
+        || basename.len() > 255
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '<' | '>' | '|' | '"'))
+    {
+        return Err(format!("invalid process path: {raw:?}"));
+    }
+    Ok(value.to_string())
+}
+
+/// Duplicate test for selection entries, case-insensitive
+/// (Windows paths/names are): identical entries duplicate, and
+/// a bare name duplicates a path whose basename it equals
+/// (the name already matches that exe wherever it lives). Two
+/// paths with the same basename in different folders do NOT
+/// duplicate — `process_path` / WFP app-id tell them apart.
+pub fn process_entries_duplicate(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (is_process_path(a), is_process_path(b)) {
+        (false, true) => a.eq_ignore_ascii_case(process_basename(b)),
+        (true, false) => process_basename(a).eq_ignore_ascii_case(b),
+        _ => false,
+    }
 }
 
 /// Options shared by both generators.
@@ -209,6 +272,11 @@ pub struct GenOptions {
     pub api_port: u16,
     /// Iranian destinations go direct (see module docs).
     pub iran_mode: bool,
+    /// Ad blocker (Android `blockAds`): reject the curated
+    /// ad-domain suffixes in [`crate::adblock`] before custom
+    /// and Iran rules. Off = no rule emitted. MASQUE (usque)
+    /// has no routing layer and ignores this.
+    pub block_ads: bool,
     /// Ordered custom rules, evaluated above Iran mode.
     pub routing_rules: Vec<RoutingRule>,
     /// Share VPN SOCKS5 half (Android `shareLan`): widen the
@@ -233,7 +301,7 @@ pub struct GenOptions {
     /// else = plain DNS server address.
     pub dns: String,
     /// Per-process tunnel selection. sing-box emits it as
-    /// `process_name` rules; Xray rejects it (use
+    /// `process_name`/`process_path` rules; Xray rejects it (use
     /// [`split_process_rules`] + helper WFP enforcement).
     pub process_selection: ProcessSelection,
 }
@@ -246,6 +314,7 @@ impl Default for GenOptions {
             http_port: 8080,
             api_port: DEFAULT_API_PORT,
             iran_mode: false,
+            block_ads: false,
             routing_rules: Vec::new(),
             share_lan: false,
             share_http: false,
@@ -286,7 +355,7 @@ pub fn split_process_rules(opts: &GenOptions) -> Result<(GenOptions, Vec<Routing
         if rule.kind == RouteKind::Process {
             rules.push(RoutingRule {
                 kind: RouteKind::Process,
-                value: validate_process_name(&rule.value)
+                value: validate_process_value(&rule.value)
                     .unwrap_or_else(|_| rule.value.trim().to_string()),
                 action: rule.action,
             });
@@ -297,7 +366,7 @@ pub fn split_process_rules(opts: &GenOptions) -> Result<(GenOptions, Vec<Routing
     });
     // Validate extracted names properly (retain closure cannot fail).
     for rule in &rules {
-        validate_process_name(&rule.value)?;
+        validate_process_value(&rule.value)?;
     }
     rules.extend(opts.process_selection.helper_rules()?);
     stripped.process_selection = ProcessSelection::default();
@@ -636,14 +705,16 @@ pub fn generate_xray(profile: &Profile, opts: &GenOptions) -> Result<Value, Stri
         ("port", json!("53")),
         ("outboundTag", json!("dns-out")),
     ]));
-    // QUIC reject (Android parity): these servers do not relay
-    // UDP, so UDP/443 fails fast and clients fall back to TCP.
-    // Placed ahead of user rules exactly as Android emits it.
-    rules.push(field(vec![
-        ("network", json!("udp")),
-        ("port", json!("443")),
-        ("outboundTag", json!("block")),
-    ]));
+    // Ad blocker (opt-in, default off): block known
+    // ad-serving domains before custom/Iran rules (Android
+    // placement). Off = no rule emitted, byte-identical
+    // config. Content domains are never in adblock::DOMAINS.
+    if opts.block_ads {
+        rules.push(field(vec![
+            ("domain", json!(adblock::xray_rules())),
+            ("outboundTag", json!("block")),
+        ]));
+    }
     // Custom rules, list order, above the Iran preset.
     for rule in &opts.routing_rules {
         let outbound_tag = match rule.action {
@@ -680,6 +751,19 @@ pub fn generate_xray(profile: &Profile, opts: &GenOptions) -> Result<Value, Stri
             ("outboundTag", json!("direct")),
         ]));
     }
+    // QUIC reject, BELOW custom + Iran rules: these proxy
+    // servers do not relay UDP, so proxy-bound UDP/443 fails
+    // fast and clients fall back to TCP — but a custom-rule or
+    // Iranian destination leaves direct, where QUIC works and
+    // some domestic sites/CDNs are HTTP/3-first or only.
+    // (Android's builders document exactly this placement;
+    // their emitted order drifted above the preset, which
+    // blackholed domestic QUIC. Windows follows the intent.)
+    rules.push(field(vec![
+        ("network", json!("udp")),
+        ("port", json!("443")),
+        ("outboundTag", json!("block")),
+    ]));
     let domain_strategy =
         if opts.iran_mode || opts.routing_rules.iter().any(|r| r.kind == RouteKind::Ip) {
             "IPIfNonMatch"
@@ -1150,9 +1234,12 @@ pub fn generate_singbox(profile: &Profile, opts: &GenOptions) -> Result<Value, S
         dns_servers.push(json!({ "type": "udp", "tag": "bootstrap", "server": BOOTSTRAP_DNS }));
     }
     if opts.iran_mode {
-        // No detour: rides the default dialer on the physical
-        // interface (a literal detour to the option-less direct
-        // outbound is fatal in the lx core).
+        // No detour: rides the default dialer, which the
+        // helper binds to the physical interface at spawn
+        // (`route.default_interface`, see helper `core_bind`;
+        // a literal detour to the option-less direct outbound
+        // is fatal in the lx core). Unbound, this query would
+        // re-enter the TUN by destination route and loop.
         dns_servers.push(json!({ "type": "udp", "tag": "iran", "server": IRAN_DNS }));
     }
     let has_custom_direct_domain = opts
@@ -1246,8 +1333,6 @@ pub fn generate_singbox(profile: &Profile, opts: &GenOptions) -> Result<Value, S
     let mut route_rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
-        // QUIC reject ahead of user rules, as Android emits it.
-        json!({ "network": "udp", "port": 443, "action": "reject" }),
     ];
     // Per-process selection (Android per-app parity). ExceptSelected
     // processes never enter the tunnel on Android, so their direct
@@ -1258,18 +1343,70 @@ pub fn generate_singbox(profile: &Profile, opts: &GenOptions) -> Result<Value, S
     // still hijacked for all processes; sing-box DNS rules cannot
     // match process_name in this shape.)
     let selection_mode = opts.process_selection.effective_mode()?;
-    let selection_names = opts.process_selection.cleaned()?;
+    let selection = opts.process_selection.cleaned()?;
+    // Names match by basename anywhere; picked exe paths match
+    // that exact file (`process_path`). Both shapes get their
+    // own rule at the same position.
+    let selection_rules = |outbound: &str| -> Vec<Value> {
+        let (paths, names): (Vec<&String>, Vec<&String>) =
+            selection.iter().partition(|e| is_process_path(e));
+        let mut rules = Vec::new();
+        if !names.is_empty() {
+            rules.push(json!({ "process_name": names, "outbound": outbound }));
+        }
+        if !paths.is_empty() {
+            rules.push(json!({ "process_path": paths, "outbound": outbound }));
+        }
+        rules
+    };
     if selection_mode == ProcessSelectionMode::ExceptSelected {
-        route_rules.push(json!({
-            "process_name": selection_names, "outbound": "direct"
-        }));
+        route_rules.extend(selection_rules("direct"));
+    }
+    // Ad blocker (opt-in, default off): reject known
+    // ad-serving domains before custom/Iran rules (Android
+    // placement). Below ExceptSelected so excepted processes
+    // (direct, outside the tunnel) are untouched, exactly as
+    // Android per-app exclusion; under OnlySelected the rule
+    // is scoped to the selected processes (one rule per entry
+    // shape — process_name + process_path would AND), so
+    // non-selected processes keep their direct final. Off =
+    // no rule emitted, byte-identical config.
+    if opts.block_ads {
+        if selection_mode == ProcessSelectionMode::OnlySelected {
+            let (paths, names): (Vec<&String>, Vec<&String>) =
+                selection.iter().partition(|e| is_process_path(e));
+            if !names.is_empty() {
+                route_rules.push(json!({
+                    "domain_suffix": adblock::DOMAINS,
+                    "process_name": names,
+                    "action": "reject"
+                }));
+            }
+            if !paths.is_empty() {
+                route_rules.push(json!({
+                    "domain_suffix": adblock::DOMAINS,
+                    "process_path": paths,
+                    "action": "reject"
+                }));
+            }
+        } else {
+            route_rules.push(json!({
+                "domain_suffix": adblock::DOMAINS,
+                "action": "reject"
+            }));
+        }
     }
     for rule in &opts.routing_rules {
         let mut r = match rule.kind {
             RouteKind::Domain => json!({ "domain_suffix": [domain_suffix(rule)?] }),
             RouteKind::Ip => json!({ "ip_cidr": [ip_cidr(rule)?] }),
             RouteKind::Process => {
-                json!({ "process_name": [validate_process_name(&rule.value)?] })
+                let value = validate_process_value(&rule.value)?;
+                if is_process_path(&value) {
+                    json!({ "process_path": [value] })
+                } else {
+                    json!({ "process_name": [value] })
+                }
             }
         };
         match rule.action {
@@ -1293,10 +1430,44 @@ pub fn generate_singbox(profile: &Profile, opts: &GenOptions) -> Result<Value, S
             "outbound": "direct"
         }));
     }
+    // QUIC reject for the V2Ray-family outbounds only
+    // (Hysteria2/TUIC here): their servers do not relay the
+    // tunnel's UDP, so proxy-bound UDP/443 fails fast and
+    // clients fall back to TCP. Placement is below
+    // ExceptSelected/custom/Iran, so direct-bound QUIC —
+    // domestic sites above all — still leaves direct, and
+    // WireGuard/AmneziaWG endpoints get no reject at all (a
+    // WG tunnel is UDP-native and carries QUIC fine). Under
+    // OnlySelected the reject is scoped to the selected
+    // processes: everyone else's final is direct, and their
+    // QUIC must not be rejected on its way out physically.
+    // (Android's builder documents this placement/scope; its
+    // emitted order drifted to the top for every family.)
+    if is_outbound {
+        // One reject rule per entry shape: a rule carrying both
+        // process_name and process_path would AND them.
+        let mut quic_rules = vec![json!({ "network": "udp", "port": 443, "action": "reject" })];
+        if selection_mode == ProcessSelectionMode::OnlySelected {
+            let (paths, names): (Vec<&String>, Vec<&String>) =
+                selection.iter().partition(|e| is_process_path(e));
+            quic_rules.clear();
+            if !names.is_empty() {
+                quic_rules.push(json!({
+                    "network": "udp", "port": 443, "action": "reject",
+                    "process_name": names
+                }));
+            }
+            if !paths.is_empty() {
+                quic_rules.push(json!({
+                    "network": "udp", "port": 443, "action": "reject",
+                    "process_path": paths
+                }));
+            }
+        }
+        route_rules.extend(quic_rules);
+    }
     if selection_mode == ProcessSelectionMode::OnlySelected {
-        route_rules.push(json!({
-            "process_name": selection_names, "outbound": "proxy"
-        }));
+        route_rules.extend(selection_rules("proxy"));
     }
     let route = obj(vec![
         ("rules", Value::Array(route_rules)),
@@ -1986,7 +2157,7 @@ fn masque_info(profile: &Profile) -> Result<MasqueInfo, String> {
 /// expression (usque has no domain routing or split-DNS: an
 /// Iranian domain resolving to a foreign IP is tunnelled, one
 /// resolving to an Iranian/private IP goes direct via the
-/// helper's aggregated exclusion routes — that IP-level
+/// helper's exact exclusion routes — that IP-level
 /// behaviour is the whole of MASQUE Iran mode, exactly as on
 /// Android), sharing needs an app-side proxy, and there is
 /// no outer TCP TLS ClientHello to fragment.
@@ -2453,6 +2624,79 @@ mod tests {
     }
 
     #[test]
+    fn quic_reject_below_custom_and_iran_and_absent_for_wireguard() {
+        // Xray: UDP/443 block sits below the Iran preset, so
+        // domestic QUIC leaves direct; only proxy-bound QUIC
+        // is blocked.
+        let vless = profile(Protocol::Vless, &[("security", "tls")]);
+        let opts = GenOptions {
+            iran_mode: true,
+            ..GenOptions::default()
+        };
+        let cfg = generate_xray(&vless, &opts).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let iran_ip = rules
+            .iter()
+            .position(|r| r.to_string().contains("217.218.0.0/15"))
+            .unwrap();
+        let quic = rules
+            .iter()
+            .position(|r| r["network"] == "udp" && r["port"] == "443")
+            .unwrap();
+        assert!(iran_ip < quic);
+        assert_eq!(rules[quic]["outboundTag"], "block");
+
+        // sing-box HY2: reject below the Iran CIDR rule.
+        let hy2 = profile(Protocol::Hysteria2, &[("sni", "srv.example.com")]);
+        let cfg = generate_singbox(&hy2, &opts).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let iran_ip = rules
+            .iter()
+            .position(|r| {
+                r["ip_cidr"]
+                    .as_array()
+                    .is_some_and(|a| a.len() == 1780 + 578)
+            })
+            .unwrap();
+        let quic = rules
+            .iter()
+            .position(|r| r["network"] == "udp" && r["port"] == 443)
+            .unwrap();
+        assert!(iran_ip < quic);
+        assert!(rules[quic].get("process_name").is_none());
+
+        // WireGuard endpoint: no QUIC reject at all (UDP-native).
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_PRIV}\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = {WG_PUB}\nEndpoint = 203.0.113.7:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let wg = parse_wireguard_conf("WG", &conf).unwrap();
+        let cfg = generate_singbox(&wg, &opts).unwrap();
+        assert!(!cfg["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["network"] == "udp" && r["port"] == 443));
+
+        // OnlySelected: reject scoped to the selected process
+        // so non-selected direct QUIC is untouched.
+        let opts = GenOptions {
+            iran_mode: true,
+            process_selection: ProcessSelection {
+                mode: ProcessSelectionMode::OnlySelected,
+                processes: vec!["game.exe".into()],
+            },
+            ..GenOptions::default()
+        };
+        let cfg = generate_singbox(&hy2, &opts).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let quic = rules
+            .iter()
+            .find(|r| r["network"] == "udp" && r["port"] == 443)
+            .unwrap();
+        assert_eq!(quic["process_name"][0], "game.exe");
+    }
+
+    #[test]
     fn process_rule_singbox_only() {
         let opts = GenOptions {
             routing_rules: vec![rule(RouteKind::Process, "chrome.exe", RouteAction::Proxy)],
@@ -2563,6 +2807,95 @@ mod tests {
             processes: vec!["a.exe".into()],
         };
         assert_eq!(only.helper_rules().unwrap()[0].action, RouteAction::Proxy);
+    }
+
+    #[test]
+    fn picked_exe_paths_validate_dedupe_and_route() {
+        // Validation: full paths pass, junk paths fail.
+        assert_eq!(
+            validate_process_value(r" C:\Games\game.exe ").unwrap(),
+            r"C:\Games\game.exe"
+        );
+        for bad in [
+            r"C:\Games\",
+            r"C:\Games\*.exe",
+            "C:\\Ga|mes\\game.exe",
+            r"C:\..",
+        ] {
+            assert!(validate_process_value(bad).is_err(), "{bad:?}");
+        }
+        // Dedupe: same path different case, and name-vs-path with
+        // the same basename, collapse; same basename in another
+        // folder is a different app and stays.
+        let sel = ProcessSelection {
+            mode: ProcessSelectionMode::OnlySelected,
+            processes: vec![
+                r"C:\Games\game.exe".into(),
+                r"c:\games\GAME.EXE".into(),
+                "game.exe".into(),
+                r"D:\Other\game.exe".into(),
+                "chrome.exe".into(),
+                r"C:\Program Files\Chrome\CHROME.EXE".into(),
+            ],
+        };
+        assert_eq!(
+            sel.cleaned().unwrap(),
+            vec![
+                r"C:\Games\game.exe".to_string(),
+                r"D:\Other\game.exe".to_string(),
+                "chrome.exe".to_string(),
+            ]
+        );
+        // sing-box: paths become process_path, names process_name.
+        let wg = profile(Protocol::Hysteria2, &[("sni", "srv.example.com")]);
+        let opts = GenOptions {
+            process_selection: sel.clone(),
+            routing_rules: vec![rule(
+                RouteKind::Process,
+                r"E:\Tools\tool.exe",
+                RouteAction::Block,
+            )],
+            ..GenOptions::default()
+        };
+        let cfg = generate_singbox(&wg, &opts).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let path_rule = rules
+            .iter()
+            .find(|r| r.get("process_path").is_some() && r["outbound"] == "proxy")
+            .unwrap();
+        assert_eq!(path_rule["process_path"].as_array().unwrap().len(), 2);
+        let name_rule = rules
+            .iter()
+            .find(|r| r.get("process_name").is_some())
+            .unwrap();
+        assert_eq!(name_rule["process_name"], json!(["chrome.exe"]));
+        assert!(rules.iter().any(|r| {
+            r["process_path"] == json!([r"E:\Tools\tool.exe"]) && r["action"] == "reject"
+        }));
+        // QUIC reject (Hysteria2 outbound) is scoped to the
+        // selection, paths included, never unscoped.
+        assert!(rules.iter().any(|r| {
+            r["network"] == "udp"
+                && r["action"] == "reject"
+                && r["process_path"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == r"C:\Games\game.exe"))
+        }));
+        assert!(!rules.iter().any(|r| {
+            r["network"] == "udp"
+                && r["action"] == "reject"
+                && r.get("process_name").is_none()
+                && r.get("process_path").is_none()
+        }));
+        // Xray/MASQUE split: the full path reaches the helper
+        // unchanged (WFP app-id), never reduced to a basename.
+        let (_, helper_rules) = split_process_rules(&opts).unwrap();
+        assert!(helper_rules
+            .iter()
+            .any(|r| r.value == r"C:\Games\game.exe" && r.action == RouteAction::Proxy));
+        assert!(helper_rules
+            .iter()
+            .any(|r| r.value == r"E:\Tools\tool.exe" && r.action == RouteAction::Block));
     }
 
     #[test]
@@ -2814,6 +3147,66 @@ mod tests {
         let hy2 = profile(Protocol::Hysteria2, &[("sni", "srv.example.com")]);
         let cfg = generate_singbox(&hy2, &GenOptions::default()).unwrap();
         assert!(!cfg.to_string().contains("217.218.0.0/15"));
+    }
+
+    #[test]
+    fn ad_blocker_rules_both_engines_and_off_is_absent() {
+        let opts = GenOptions {
+            block_ads: true,
+            iran_mode: true,
+            routing_rules: vec![rule(RouteKind::Domain, "example.com", RouteAction::Direct)],
+            ..GenOptions::default()
+        };
+        // Xray: domain-suffix block rule above custom + Iran.
+        let vless = profile(Protocol::Vless, &[("security", "tls")]);
+        let cfg = generate_xray(&vless, &opts).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let ad = rules
+            .iter()
+            .position(|r| r.to_string().contains("domain:doubleclick.net"))
+            .unwrap();
+        assert_eq!(rules[ad]["outboundTag"], "block");
+        assert_eq!(
+            rules[ad]["domain"].as_array().unwrap().len(),
+            adblock::DOMAINS.len()
+        );
+        let custom = rules
+            .iter()
+            .position(|r| r.to_string().contains("domain:example.com"))
+            .unwrap();
+        assert!(ad < custom);
+        // Content domains are never in the block list.
+        let text = rules[ad].to_string();
+        for content in ["googlevideo.com", "spotifycdn.com", "sndcdn.com"] {
+            assert!(!text.contains(content));
+        }
+        // sing-box (WireGuard endpoint): reject rule, same list.
+        let conf = format!(
+            "[Interface]\nPrivateKey = {WG_PRIV}\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = {WG_PUB}\nEndpoint = 203.0.113.7:51820\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let wg = parse_wireguard_conf("WG", &conf).unwrap();
+        let cfg = generate_singbox(&wg, &opts).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let ad = rules
+            .iter()
+            .position(|r| r.to_string().contains("doubleclick.net"))
+            .unwrap();
+        assert_eq!(rules[ad]["action"], "reject");
+        assert_eq!(
+            rules[ad]["domain_suffix"].as_array().unwrap().len(),
+            adblock::DOMAINS.len()
+        );
+        let custom = rules
+            .iter()
+            .position(|r| r.to_string().contains("example.com"))
+            .unwrap();
+        assert!(ad < custom);
+        // Off: no ad rule in either engine.
+        let off = GenOptions::default();
+        let cfg = generate_xray(&vless, &off).unwrap();
+        assert!(!cfg.to_string().contains("doubleclick"));
+        let cfg = generate_singbox(&wg, &off).unwrap();
+        assert!(!cfg.to_string().contains("doubleclick"));
     }
 
     #[test]

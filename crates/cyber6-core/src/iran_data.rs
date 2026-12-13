@@ -21,12 +21,14 @@
 //! Iran mode. On Android the MASQUE TUN route set *is* the
 //! policy (default route + bypass exclusions, aggregated to
 //! /16 v4 and /32 v6 since v2.3.8 because thousands of exact
-//! exclusions broke VPN validation). The route-math helpers
-//! below expose the same sets for the Windows helper, which
-//! owns Wintun routes; wiring them into route installation is
-//! app/helper-side, not generator-side. Domain-suffix bypass
-//! and custom domain rules likewise have no MASQUE expression
-//! (Android MASQUE expresses only IP custom rules as routes).
+//! exclusions broke VPN validation there). Windows has no
+//! such validation limit — the helper installs routes through
+//! the IP Helper API — so it installs the EXACT exclusion set
+//! ([`iran_exclusions_exact`]); the aggregated set is kept
+//! only so stale-route cleanup can still recognise routes an
+//! older build installed. Domain-suffix bypass and custom
+//! domain rules likewise have no MASQUE expression (Android
+//! MASQUE expresses only IP custom rules as routes).
 
 /// Iranian IPv4 CIDRs (1780), space-separated.
 const IRAN_CIDRS_V4_PACKED: &str = concat!(
@@ -700,22 +702,24 @@ pub fn masque_iran_bypass_routes_v4() -> Vec<String> {
     blocks.iter().map(|(s, e)| block_to_cidr(*s, *e)).collect()
 }
 
-/// Android v2.3.8 aggregated MASQUE Iran exclusions: each
-/// bypass-tiling block widened to its /16 (v4) and each
-/// Iranian v6 CIDR to its /32, deduplicated. This is what
-/// Android actually installs beside `0.0.0.0/0` + `::/0`,
-/// because thousands of exact exclusions broke VPN
-/// validation on device. Tradeoffs, inherited deliberately:
-/// foreign addresses inside those supernets also go direct,
-/// and a bypass block wider than /16 (e.g. `10.0.0.0/8`)
-/// contributes only its first /16, so the rest of that
-/// private range is tunnelled. The Windows helper may prefer
-/// the exact sets above if Wintun route installation proves
-/// fast/valid enough; that is a helper-side decision.
-/// The v6 private entries Android passes (`::1/128`,
-/// `fc00::/7`) are kept exact here: Android's string
-/// aggregation turns them into an invalid prefix (skipped by
-/// the platform) and `fc00::/32` respectively.
+/// LEGACY Android v2.3.8 aggregated MASQUE Iran exclusions:
+/// each bypass-tiling block widened to its /16 (v4) and each
+/// Iranian v6 CIDR to its /32, deduplicated. Android installs
+/// this beside `0.0.0.0/0` + `::/0` because thousands of
+/// exact exclusions broke VPN validation on device. Windows
+/// no longer installs it — the aggregation is lossy in both
+/// directions: foreign addresses inside the v4 /16 supernets
+/// go direct (and can be filtered where the tunnel would
+/// have worked), a bypass block wider than /16 (e.g.
+/// `10.0.0.0/8`) contributes only its first /16, and 492 of
+/// the 578 Iranian v6 CIDRs are WIDER than /32 (/26–/30), so
+/// their /32 "aggregation" covers only a fraction of the
+/// range and the rest tunnels — plus `2a0e::/26` aggregates
+/// to the unparsable string `2a0e:::/32`, which used to fail
+/// the whole exclusion install whenever a physical IPv6
+/// default existed. Kept verbatim only so stale-route
+/// cleanup can recognise (and remove) routes an older build
+/// installed; new installs use [`iran_exclusions_exact`].
 pub fn masque_iran_exclusions_aggregated() -> (Vec<String>, Vec<String>) {
     let mut v4: Vec<String> = Vec::new();
     for route in masque_iran_bypass_routes_v4() {
@@ -742,6 +746,55 @@ pub fn masque_iran_exclusions_aggregated() -> (Vec<String>, Vec<String>) {
     for exact in ["::1/128", "fc00::/7"] {
         v6.push(exact.to_string());
     }
+    (v4, v6)
+}
+
+/// Private IPv4 ranges that are meaningful as gateway-routed
+/// exclusions beside the TUN split-default: a destination in
+/// one of these that is not on a locally connected subnet
+/// (the connected route is more specific and wins) should
+/// still leave via the physical gateway, not the tunnel.
+/// The rest of [`PRIVATE_V4`] is deliberately absent:
+/// loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`),
+/// multicast/reserved (`224.0.0.0/4`, `240.0.0.0/4`),
+/// `0.0.0.0/8`, `192.0.0.0/24` and the benchmarking block
+/// `198.18.0.0/15` (the tun2socks adapter's own addressing)
+/// already beat the split-default /1s with their local
+/// routes, and installing them via the gateway at metric 1
+/// would hijack local traffic (the aggregated set did
+/// exactly that for `127.0.0.0/16`).
+const EXCLUSION_PRIVATE_V4: &[&str] = &[
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+
+/// Exact MASQUE Iran-mode exclusion routes for the Windows
+/// helper to install via the physical gateway beside the
+/// split-default pair: the full Iranian set (v4 merged and
+/// tiled exactly, v6 verbatim) plus the gateway-routable
+/// private ranges above and ULA `fc00::/7`. No supernets:
+/// a foreign address never goes direct by accident, and no
+/// Iranian address tunnels by accident. `::1/128` and
+/// `fe80::/10`/`ff00::/8` are absent for the same reason as
+/// their v4 counterparts — their local routes already win,
+/// and a gateway route for `::1` at metric 1 would compete
+/// with loopback. Route count is ~1.8k v4 + ~0.6k v6, which
+/// the IP Helper API installs in well under the helper's
+/// Iran-route timeout; Android's aggregation exists only
+/// because its VPN validation choked on exact exclusions.
+pub fn iran_exclusions_exact() -> (Vec<String>, Vec<String>) {
+    let mut cidrs = iran_cidrs_v4();
+    cidrs.extend(EXCLUSION_PRIVATE_V4.iter().copied());
+    let mut v4: Vec<String> = Vec::new();
+    for (s, e) in merged_intervals_v4(&cidrs) {
+        let mut blocks: Vec<(u64, u64)> = Vec::new();
+        tile_gap(s, e, &mut blocks);
+        v4.extend(blocks.iter().map(|(s, e)| block_to_cidr(*s, *e)));
+    }
+    let mut v6: Vec<String> = iran_cidrs_v6().iter().map(|s| s.to_string()).collect();
+    v6.push("fc00::/7".to_string());
     (v4, v6)
 }
 
@@ -798,6 +851,57 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), v4.len());
+    }
+
+    #[test]
+    fn exact_exclusions_cover_iran_and_nothing_foreign() {
+        let (v4, v6) = iran_exclusions_exact();
+        // Every route parses as a real network (the aggregated
+        // set's `2a0e:::/32` failure mode cannot recur).
+        for route in v4.iter().chain(v6.iter()) {
+            let (addr, prefix) = route.split_once('/').unwrap();
+            let ip: std::net::IpAddr = addr.parse().unwrap_or_else(|_| panic!("{route}"));
+            let prefix: u8 = prefix.parse().unwrap();
+            assert!(prefix <= if ip.is_ipv4() { 32 } else { 128 }, "{route}");
+        }
+        // v4 coverage is exactly Iranian + routable private:
+        // the Iran resolver and a LAN range are in, foreign
+        // resolvers and the local-only specials are out.
+        let covered = |ip: &str| {
+            let (v, _) = parse_v4(ip).unwrap();
+            v4.iter()
+                .filter_map(|r| parse_v4(r))
+                .any(|(s, e)| v >= s && v <= e)
+        };
+        assert!(covered("217.218.127.127"));
+        assert!(covered("10.20.30.40"));
+        assert!(covered("172.20.0.1"));
+        assert!(covered("100.100.0.1"));
+        assert!(!covered("8.8.8.8"));
+        assert!(!covered("1.1.1.1"));
+        assert!(!covered("127.0.0.1"));
+        assert!(!covered("169.254.1.1"));
+        assert!(!covered("198.18.0.1"));
+        // No v4 supernet widening: total covered addresses
+        // equal the merged Iranian+private set exactly.
+        let mut cidrs = iran_cidrs_v4();
+        cidrs.extend(EXCLUSION_PRIVATE_V4.iter().copied());
+        let want: u64 = merged_intervals_v4(&cidrs)
+            .iter()
+            .map(|(s, e)| e - s + 1)
+            .sum();
+        let got: u64 = v4
+            .iter()
+            .filter_map(|r| parse_v4(r))
+            .map(|(s, e)| e - s + 1)
+            .sum();
+        assert_eq!(got, want);
+        // v6 is the verbatim Iranian set (incl. the /26 the
+        // aggregation mangled) plus ULA; no loopback route.
+        assert_eq!(v6.len(), 578 + 1);
+        assert!(v6.contains(&"2a0e::/26".to_string()));
+        assert!(v6.contains(&"fc00::/7".to_string()));
+        assert!(!v6.contains(&"::1/128".to_string()));
     }
 
     #[test]

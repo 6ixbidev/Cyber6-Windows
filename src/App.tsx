@@ -5,7 +5,7 @@ import { FlagIcon, NameWithFlags, countryCodeFromName } from "./flags";
 import { applyPingToProfiles, mergeCountry, pingBand, resortBucket, rowPingState, sortByPingLive } from "./rowState";
 import {
   AppData, ConnState, ConnStatus, Family, Language, NetworkInfo, PingOutcome, PingProgressEvent,
-  PingResult, Profile, ProfileCountry, Protocol, RoutingRule, ScanHit, ScanProgressEvent, Settings, SniHit,
+  PickedApp, PingResult, Profile, ProfileCountry, Protocol, RoutingRule, ScanHit, ScanProgressEvent, Settings, SniHit,
   SpeedResult, Subscription, UpdateInfo, UsageDay, defaultData,
 } from "./types";
 
@@ -29,6 +29,36 @@ const isConnectGuard = (err: unknown) => CONNECT_GUARD.test(String(err));
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
   return tauriInvoke<T>(cmd, args);
+}
+
+/* Per-app tunnel entries: bare exe names typed by hand
+   (chrome.exe) and full exe paths picked in File Explorer.
+   Dedupe mirrors cyber6-core `process_entries_duplicate`:
+   case-insensitive, a bare name duplicates a path with the
+   same basename, two same-basename paths in different
+   folders are different apps. */
+const isProcessPath = (entry: string) => entry.includes("\\") || entry.includes("/");
+const processBasename = (entry: string) => entry.split(/[\\/]/).pop() ?? entry;
+function processDuplicate(a: string, b: string): boolean {
+  const x = a.toLowerCase(), y = b.toLowerCase();
+  if (x === y) return true;
+  if (!isProcessPath(a) && isProcessPath(b)) return x === processBasename(b).toLowerCase();
+  if (isProcessPath(a) && !isProcessPath(b)) return processBasename(a).toLowerCase() === y;
+  return false;
+}
+/** Merge new entries into the selection; returns the merged
+ *  list and how many were actually added (rest were dupes). */
+function mergeProcessEntries(existing: string[], added: string[]): { list: string[]; addedCount: number } {
+  const list = [...existing];
+  let addedCount = 0;
+  for (const raw of added) {
+    const entry = raw.trim();
+    if (entry && !list.some((e) => processDuplicate(e, entry))) {
+      list.push(entry);
+      addedCount++;
+    }
+  }
+  return { list, addedCount };
 }
 
 /* ---------------- vendored QR encoder (byte mode, EC level L, v1–9) ----------------
@@ -199,6 +229,46 @@ function formatBytes(n: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"]; let v = n, i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
   return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+/* Hero Download/Upload rate math. Totals are session-cumulative
+   bytes from the backend; the rate is the delta over the real
+   interval between the two samples that produced them.
+   - Unchanged totals => rate 0. (The old code skipped the
+     update when totals were unchanged, so the last burst's
+     rate stayed on the cards forever while idle.)
+   - A new session (profile/state change, or totals going
+     backwards on switch/resume/recovery) re-baselines: totals
+     shown, rate 0, never a diff against the old session.
+   - Samples landing <0.5 s after the previous one (queued /
+     overlapping polls resolving together) keep the previous
+     baseline and rate; dividing their delta by ~0 produced
+     absurd fake speeds. The next regular poll then averages
+     over the full interval.
+   Returns the traffic to show (null = keep previous rates,
+   update totals only) and the sample to baseline on next. */
+type TrafficSample = { down: number; up: number; at: number; pid: string | null; state: ConnState };
+function nextTraffic(
+  prev: TrafficSample | null,
+  s: { downloadBytes: number; uploadBytes: number; profileId?: string | null; state: ConnState },
+  now: number,
+): { rates: { downRate: number; upRate: number } | null; sample: TrafficSample | null } {
+  const pid = s.profileId ?? null;
+  if (s.state !== "connected")
+    return { rates: { downRate: 0, upRate: 0 }, sample: null };
+  const sample: TrafficSample = { down: s.downloadBytes, up: s.uploadBytes, at: now, pid, state: s.state };
+  if (!prev || prev.pid !== pid || prev.state !== "connected"
+      || s.downloadBytes < prev.down || s.uploadBytes < prev.up)
+    return { rates: { downRate: 0, upRate: 0 }, sample };
+  const dt = (now - prev.at) / 1000;
+  if (dt < 0.5) return { rates: null, sample: prev };
+  return {
+    rates: {
+      downRate: (s.downloadBytes - prev.down) / dt,
+      upRate: (s.uploadBytes - prev.up) / dt,
+    },
+    sample,
+  };
 }
 function pingColor(ms?: number): string {
   // Android bands (rowState.pingBand): <=400 green, 400-700
@@ -407,6 +477,7 @@ export default function App() {
   const [connectedId, setConnectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [noticeOk, setNoticeOk] = useState(false);
+  const noticeTimer = useRef<number | null>(null);
   const [traffic, setTraffic] = useState({ down: 0, up: 0, downRate: 0, upRate: 0 });
   const [sessionSec, setSessionSec] = useState(0);
   const [importOpen, setImportOpen] = useState(false);
@@ -424,6 +495,22 @@ export default function App() {
   const [netInfo, setNetInfo] = useState<NetworkInfo | null>(null);
   const [netLoading, setNetLoading] = useState(false);
   const [countries, setCountries] = useState<Record<string, ProfileCountry>>({});
+  /* Best-effort exe icons for picked-path entries, keyed by
+     path; null = extraction failed, row shows name + path. */
+  const [appIcons, setAppIcons] = useState<Record<string, string | null>>({});
+  /* Fetch icons for saved picked paths (e.g. after restart);
+     picked-now icons arrive with the picker result itself. */
+  useEffect(() => {
+    if (!inTauri) return;
+    for (const entry of data.settings.tunnelProcesses) {
+      if (!isProcessPath(entry) || entry in appIcons) continue;
+      setAppIcons((m) => ({ ...m, [entry]: null }));
+      invoke<string | null>("app_icon", { path: entry })
+        .then((icon) => { if (icon) setAppIcons((m) => ({ ...m, [entry]: icon })); })
+        .catch(() => undefined);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data.settings.tunnelProcesses]);
   const [pingPulse, setPingPulse] = useState(0);
   const [menu, setMenu] = useState<null | { title: ReactNode; items: { label: string; danger?: boolean; action: () => void }[] }>(null);
   const [subMenuId, setSubMenuId] = useState<string | null>(null);
@@ -448,7 +535,12 @@ export default function App() {
   // (a second press must not instantly cancel the first).
   const connectGenRef = useRef(0);
   const connectStartedAtRef = useRef(0);
-  const lastTraffic = useRef<{ down: number; up: number; at: number } | null>(null);
+  const lastTraffic = useRef<TrafficSample | null>(null);
+  // Status polls can overlap (a slow core-stats read outlasts
+  // the 2 s interval); only the newest poll may apply, or an
+  // older sample landing late moves totals/rates backwards.
+  const trafficPollSeq = useRef(0);
+  const trafficAppliedSeq = useRef(0);
   const backStack = useRef<View[]>([]);
   const pingRun = useRef<{ id: number; cancelled: boolean; ids: Set<string> }>({ id: 0, cancelled: false, ids: new Set() });
   const lastResortBucket = useRef(0);
@@ -468,10 +560,27 @@ export default function App() {
   const rtl = data.settings.language === "fa";
   // Safety net: the raw backend connect-guard message is never
   // shown, whichever path surfaces it — always the clean text.
-  const say = (msg: string, ok = false) => {
-    setNotice(isConnectGuard(msg) ? t.connectionBusy : msg);
+  /* Every status message is a transient toast: it appears, then
+     auto-dismisses — never fixed text pinned to a page (the old
+     inline notice stayed at the top of the profiles screen
+     forever, e.g. "Added" after a subscription update).
+     durationMs=0 keeps a progress message (e.g. contacting
+     Cloudflare) until the next say() replaces it. */
+  const say = (msg: string, ok = false, durationMs?: number) => {
+    if (noticeTimer.current !== null) { window.clearTimeout(noticeTimer.current); noticeTimer.current = null; }
+    const text = isConnectGuard(msg) ? t.connectionBusy : msg;
+    setNotice(text);
     setNoticeOk(ok);
+    if (!text) return;
+    const ms = durationMs ?? Math.min(ok ? 8000 : 12000,
+      Math.max(ok ? 3000 : 6000, text.length * 60));
+    if (ms > 0) noticeTimer.current = window.setTimeout(() => {
+      noticeTimer.current = null; setNotice("");
+    }, ms);
   };
+  useEffect(() => () => {
+    if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
+  }, []);
 
   /* Session timer: the backend's sessionElapsedSecs is
      authoritative (it resets on every successful connect, switch,
@@ -571,7 +680,9 @@ export default function App() {
       connRef.current = s.state; connectedIdRef.current = s.profileId ?? null;
       setConn(s.state); setConnectedId(s.profileId ?? null);
       syncSessionFromBackend(s);
-      setTraffic((tr) => ({ ...tr, down: s.downloadBytes, up: s.uploadBytes }));
+      const { sample } = nextTraffic(null, s, Date.now());
+      lastTraffic.current = sample;
+      setTraffic({ down: s.downloadBytes, up: s.uploadBytes, downRate: 0, upRate: 0 });
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -579,7 +690,10 @@ export default function App() {
   useEffect(() => {
     if (!inTauri || (conn !== "connected" && conn !== "paused" && conn !== "connecting")) return;
     const id = window.setInterval(() => {
+      const seq = ++trafficPollSeq.current;
       invoke<ConnStatus>("connection_status").then((s) => {
+        if (seq <= trafficAppliedSeq.current) return; // stale poll
+        trafficAppliedSeq.current = seq;
         // A poll that was in flight across a manual cancel must
         // not resurrect Connecting/Failed over blue Disconnected.
         if (manualCancelRef.current && connRef.current === "disconnected") return;
@@ -598,16 +712,13 @@ export default function App() {
         // switch/Smart re-pick/resume shows its reset value here,
         // never the previous session's carried-over time.
         syncSessionFromBackend(s);
-        const now = Date.now(), prev = lastTraffic.current;
-        if (!prev || prev.down !== s.downloadBytes || prev.up !== s.uploadBytes) {
-          const dt = prev ? Math.max(0.001, (now - prev.at) / 1000) : 1;
-          setTraffic({
-            down: s.downloadBytes, up: s.uploadBytes,
-            downRate: prev ? Math.max(0, (s.downloadBytes - prev.down) / dt) : 0,
-            upRate: prev ? Math.max(0, (s.uploadBytes - prev.up) / dt) : 0,
-          });
-        }
-        lastTraffic.current = { down: s.downloadBytes, up: s.uploadBytes, at: now };
+        const { rates, sample } = nextTraffic(lastTraffic.current, s, Date.now());
+        lastTraffic.current = sample;
+        setTraffic((tr) => ({
+          down: s.downloadBytes, up: s.uploadBytes,
+          downRate: rates ? rates.downRate : tr.downRate,
+          upRate: rates ? rates.upRate : tr.upRate,
+        }));
         if (s.state === "failed") say(t.failed);
       }).catch(() => undefined);
       invoke<string[]>("get_stage_log").then((lines) =>
@@ -768,6 +879,30 @@ export default function App() {
         .catch((e) => say(String(e)));
   }
 
+  /* Per-app tunnel: choose exe(s) in the native File Explorer
+     dialog. Full paths persist in tunnelProcesses beside the
+     hand-typed names and apply on the next connect, same as
+     any other selection entry. */
+  async function pickTunnelApps() {
+    if (!inTauri) { say(t.tauriOnly); return; }
+    try {
+      const picked = await invoke<PickedApp[]>("pick_tunnel_apps", {
+        title: t.chooseAppTitle, filterLabel: t.exeFilterLabel,
+      });
+      if (picked.length === 0) return; // cancelled
+      setAppIcons((m) => {
+        const next = { ...m };
+        for (const app of picked) if (app.icon) next[app.path] = app.icon;
+        return next;
+      });
+      const { list, addedCount } = mergeProcessEntries(
+        data.settings.tunnelProcesses, picked.map((a) => a.path));
+      if (addedCount === 0) { say(t.appAlreadyAdded); return; }
+      updateSettings({ tunnelProcesses: list });
+      say(t.appsAdded, true);
+    } catch (e) { say(String(e)); }
+  }
+
   function selectProfile(id: string) {
     const p = data.profiles.find((x) => x.id === id);
     if (p) { setData((d) => ({ ...d, selected: { ...d.selected, [p.family]: id } })); setSection(p.family); }
@@ -861,7 +996,7 @@ export default function App() {
           } else if (isConnectGuard(err) && retriesLeft > 0) {
             // Previous session still closing: stay in Connecting
             // and retry — never the raw guard toast, never red yet.
-            say(t.connectRetrying);
+            say(t.connectRetrying, false, 0);
             connectTimer.current = window.setTimeout(() => {
               if (connectGenRef.current === gen && !manualCancelRef.current) attempt(retriesLeft - 1);
             }, 900);
@@ -880,10 +1015,15 @@ export default function App() {
   async function pauseResume() {
     if (!inTauri) { say(t.tauriOnly); return; }
     try {
-      if (conn === "connected") { await invoke("pause_connection"); setConn("paused"); }
-      else if (conn === "paused") {
+      if (conn === "connected") {
+        await invoke("pause_connection"); setConn("paused");
+        lastTraffic.current = null;
+        setTraffic((tr) => ({ ...tr, downRate: 0, upRate: 0 }));
+      } else if (conn === "paused") {
         await invoke("resume_connection");
         resetSession(); // backend session restarts on resume
+        lastTraffic.current = null;
+        setTraffic({ down: 0, up: 0, downRate: 0, upRate: 0 });
         setConn("connected");
       }
     } catch (e) { say(String(e)); }
@@ -895,6 +1035,8 @@ export default function App() {
     try {
       await invoke("switch_profile", { id: selected.id });
       resetSession(); // new server/protocol = new session, from 0
+      lastTraffic.current = null;
+      setTraffic({ down: 0, up: 0, downRate: 0, upRate: 0 });
       setConnectedId(selected.id); setConn("connected"); say("", true); await refresh();
     } catch (e) { setConn("failed"); say(String(e)); }
   }
@@ -1254,7 +1396,6 @@ export default function App() {
           <div className="status-sub">{statusSub}</div>
         </div>
 
-        {notice && <div className={noticeOk ? "notice toast ok" : "notice toast"}>{notice}</div>}
       </section>
     );
   }
@@ -1279,7 +1420,7 @@ export default function App() {
       const r = await backend("update_subscription", { id: sub.id });
       if (r === null) return;
     }
-    if (targets.length) say(t.added, true);
+    if (targets.length) say(t.updated, true);
   }
 
   function subscriptionMenu(sub: Subscription) {
@@ -1339,7 +1480,6 @@ export default function App() {
           <button className="icon-btn" onClick={goBack} aria-label={t.back}>{rtl ? "→" : "←"}</button>
           <h2>{t.profiles} · {familyLabel}</h2>
         </div>
-        {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
 
         <div className="list-header">
           <h3>{familyLabel}</h3>
@@ -1498,7 +1638,7 @@ export default function App() {
       catch (e) { say(String(e instanceof Error ? e.message : e)); }
     };
     const fetchProfile = async (cmd: string, args?: Record<string, unknown>) => {
-      say(t.contactingCf, true);
+      say(t.contactingCf, true, 0);
       const r = await backend(cmd, args);
       if (r !== null) { say(t.added, true); closeAll(); }
     };
@@ -1524,7 +1664,6 @@ export default function App() {
       <div className="sheet-scrim" onClick={closeAll}>
         <div className="sheet dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={t.pasteText}>
           <h2>{t.pasteText}</h2>
-          {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
           <PasteBox t={t} onImport={doImport} onCancel={closeAll} />
         </div>
       </div>
@@ -1533,7 +1672,6 @@ export default function App() {
       <div className="sheet-scrim" onClick={closeAll}>
         <div className="sheet dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={t.addSubscription}>
           <h2>{t.addSubscription}</h2>
-          {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
           <SubscriptionForm t={t} busy={!!busy} onCancel={closeAll} onAdd={async (name, url) => {
             if (inTauri) {
               const r = await backend("add_subscription", { name, url });
@@ -1558,7 +1696,6 @@ export default function App() {
         <div className="sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-label={t.addProfile}>
           <div className="sheet-handle" />
           <h2>{t.addProfile}</h2>
-          {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
 
           {section === "masque" && (<>
             {option("☁", "MASQUE H3", t.masqueH3Sub, () => fetchProfile("fetch_masque", { transport: "h3" }), !!busy)}
@@ -1620,7 +1757,6 @@ export default function App() {
           {!builtin && <span className="badge" style={{ color: TINT[BADGE[p.protocol]], borderColor: TINT[BADGE[p.protocol]] }}>{BADGE[p.protocol]}</span>}
           <strong><NameWithFlags name={p.name} /></strong>
         </div>
-        {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
 
         <div className="section-label">{t.secProfile}</div>
         <div className="card">
@@ -1726,7 +1862,7 @@ export default function App() {
       </div>
     );
   }
-  const toggleSetting = (key: "iranMode" | "killSwitch" | "autostart" | "autoConnectOnBoot" | "smartConnect" | "autoScan") => (
+  const toggleSetting = (key: "iranMode" | "blockAds" | "killSwitch" | "autostart" | "autoConnectOnBoot" | "smartConnect" | "autoScan") => (
     <Toggle label={key} on={data.settings[key]} onClick={() => updateSettings({ [key]: !data.settings[key] })} />
   );
 
@@ -1746,7 +1882,6 @@ export default function App() {
   function generalView() {
     return (<>
       {pageHead(t.generalSettings)}
-      {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
       <div className="card">
         <SettingRow label={t.connectionMode} sub={t.proxyNote}
           onClick={() => setMenu({ title: t.connectionMode, items: [
@@ -1784,9 +1919,9 @@ export default function App() {
     const setRules = (routingRules: RoutingRule[]) => updateSettings({ routingRules });
     return (<>
       {pageHead(t.routingTunnel)}
-      {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
       <div className="card">
         <SettingRow label={t.iranMode} sub={t.iranModeSub}>{toggleSetting("iranMode")}</SettingRow>
+        <SettingRow label={t.blockAds} sub={t.blockAdsSub}>{toggleSetting("blockAds")}</SettingRow>
       </div>
 
       <div className="section-label">{t.routingRules}</div>
@@ -1821,15 +1956,28 @@ export default function App() {
           </label>
         ))}
         <div className="section-label">{t.processes}</div>
-        {data.settings.tunnelProcesses.map((proc) => (
-          <div className="kv" key={proc}><span className="v" dir="ltr">{proc}</span>
+        {data.settings.tunnelProcesses.map((proc) => {
+          const icon = isProcessPath(proc) ? appIcons[proc] : null;
+          return (
+          <div className="kv" key={proc}>
+            {icon
+              ? <img className="proc-icon" src={icon} alt="" />
+              : <span className="proc-icon proc-icon-fallback" aria-hidden="true">{processBasename(proc).charAt(0).toUpperCase()}</span>}
+            <span className="v proc-meta">
+              <span dir="ltr">{processBasename(proc)}</span>
+              {isProcessPath(proc) && <span className="proc-path" dir="ltr">{proc}</span>}
+            </span>
             <button className="ghost" onClick={() => updateSettings({
               tunnelProcesses: data.settings.tunnelProcesses.filter((x) => x !== proc) })}>{t.delete}</button></div>
-        ))}
+          );
+        })}
+        <div className="inline-form">
+          <button className="outline" onClick={pickTunnelApps}>{t.chooseFromExplorer}</button>
+        </div>
         <AddRow placeholder={t.addProcessHint} button={t.add} onAdd={(value) => {
-          const proc = value.trim();
-          if (proc && !data.settings.tunnelProcesses.includes(proc))
-            updateSettings({ tunnelProcesses: [...data.settings.tunnelProcesses, proc] });
+          const { list, addedCount } = mergeProcessEntries(data.settings.tunnelProcesses, [value]);
+          if (addedCount > 0) updateSettings({ tunnelProcesses: list });
+          else if (value.trim()) say(t.appAlreadyAdded);
         }} />
         <p className="hint">{t.changesNextConnect}</p>
       </div>
@@ -1841,7 +1989,6 @@ export default function App() {
     const famSelected = data.profiles.find((p) => p.id === data.selected[family]);
     return (<>
       {pageHead(title)}
-      {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
       <div className="card">
         {family === "v2ray" ? (<>
           <SettingRow label={t.smartConnect} sub={t.smartConnectSub}>{toggleSetting("smartConnect")}</SettingRow>
@@ -1878,7 +2025,6 @@ export default function App() {
   function backupView() {
     return (<>
       {pageHead(t.backupRestore)}
-      {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
       <div className="card">
         <SettingRow label={t.exportBackup} sub="cyber6-backup.json">
           <button className="primary" onClick={async () => {
@@ -1916,7 +2062,6 @@ export default function App() {
   function supportView() {
     return (<>
       {pageHead(t.support)}
-      {notice && <p className={noticeOk ? "notice ok" : "notice"}>{notice}</p>}
       <div className="card">
         <SettingRow label="Cyber6" sub={t.secureTools} />
         <SettingRow label={t.version}><span className="val num">{appVersion}</span></SettingRow>
@@ -2041,7 +2186,6 @@ export default function App() {
                 setStageLog([]); setLogCount(0);
               }}>{t.logClear}</button>
             </div>
-            {notice && <div className={noticeOk ? "notice ok" : "notice"}>{notice}</div>}
           </>
         )}
         {view === "home" && homeView()}
@@ -2077,6 +2221,10 @@ export default function App() {
             </button>
           ))}
         </nav>
+      )}
+
+      {notice && (
+        <div className={noticeOk ? "notice toast ok" : "notice toast"} role="status" aria-live="polite">{notice}</div>
       )}
 
       {menu && (
