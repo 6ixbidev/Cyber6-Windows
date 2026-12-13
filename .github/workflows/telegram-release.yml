@@ -147,5 +147,5 @@ jobs:
             i=$((i+1))
           done <<< "$ASSETS"
           MEDIA="$MEDIA]"
-          curl -f -F chat_id=@the6ixbiprojects -F media="$MEDIA" "${ARGS[@]}" \
+          curl -f --form-string chat_id=@the6ixbiprojects --form-string media="$MEDIA" "${ARGS[@]}" \
             "http://localhost:8081/bot$BOT_TOKEN/sendMediaGroup"
