@@ -519,6 +519,15 @@ export default function App() {
   const [busy, setBusy] = useState("");
   const [, setHelperOk] = useState<boolean | null>(null);
   const [appVersion, setAppVersion] = useState(__APP_VERSION__);
+  const updateCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!inTauri || updateCheckedRef.current) return;
+    updateCheckedRef.current = true;
+    invoke<UpdateInfo>("check_update").then((info) => {
+      if (info.available) say(`${t.updateAvailable}: v${info.version ?? ""}`, true);
+    }).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => {
     if (!inTauri) return;
     import("@tauri-apps/api/app").then(({ getVersion }) => getVersion())
@@ -1874,7 +1883,7 @@ export default function App() {
       if (info.available) {
         say(`${t.updateAvailable}: v${info.version ?? ""}`, true);
         if (info.url && window.confirm(`${t.updateAvailable} v${info.version ?? ""}\n${t.downloadBtn}?`))
-          window.open(info.url, "_blank");
+          await invoke("open_url", { url: info.url }).catch(() => undefined);
       } else say(t.upToDate, true);
     } catch { say(t.updateCheckFailed); } finally { setBusy(""); }
   }
@@ -2066,9 +2075,9 @@ export default function App() {
         <SettingRow label="Cyber6" sub={t.secureTools} />
         <SettingRow label={t.version}><span className="val num">{appVersion}</span></SettingRow>
         <SettingRow label="Telegram" sub="@the6ixbiprojects"
-          onClick={() => window.open("https://t.me/the6ixbiprojects", "_blank")} />
+          onClick={() => { void invoke("open_url", { url: "https://t.me/the6ixbiprojects" }).catch(() => undefined); }} />
         <SettingRow label="GitHub" sub="6ixbidev/Cyber6-Windows"
-          onClick={() => window.open("https://github.com/6ixbidev/Cyber6-Windows", "_blank")} />
+          onClick={() => { void invoke("open_url", { url: "https://github.com/6ixbidev/Cyber6-Windows" }).catch(() => undefined); }} />
         <SettingRow label={t.checkUpdates}>
           <button className="outline" disabled={busy === "check_update"} onClick={checkUpdate}>{t.checkUpdates}</button>
         </SettingRow>
