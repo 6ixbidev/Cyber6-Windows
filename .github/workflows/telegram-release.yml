@@ -90,11 +90,7 @@ jobs:
                     '<a href="https://github.com/6ixbidev">GitHub 6ixbidev</a>',
                     "", "تغییرات این نسخه:"]
           lines += [html.escape(b) for b in fa]
-          lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱",
-                    f'<a href="{universal}">دانلود نسخه Universal</a>',
-                    f'<a href="https://github.com/{repo}">گیت‌هاب پروژه</a>',
-                    '<a href="https://github.com/6ixbidev">گیت‌هاب 6ixbidev</a>',
-                    "", f"#Cyber6 #{platform}"]
+          lines += ["", f"#Cyber6 #{platform}"]
           caption = "\n".join(lines)
           if len(caption) > 1024:
               caption = caption[:1024].rsplit("\n", 1)[0]
