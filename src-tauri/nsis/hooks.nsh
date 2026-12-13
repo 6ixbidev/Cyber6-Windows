@@ -150,26 +150,25 @@
 ; killed); now close the UI if it is still running so Cyber6.exe is
 ; unlocked, without asking the user to uninstall or close anything
 ; by hand. taskkill exit 128 = process not running, not an error.
-; Core process names (xray.exe etc.) are deliberately NOT killed by
-; name: they are generic and may belong to another client; the
-; helper owns and stops ours.
+; Core processes are killed only when their executable path is
+; under $INSTDIR (see below), never by generic name alone.
 Function Cyber6CloseForUpgrade
   Push $0
   Push $1
   Push $R7
+  Push $R8
+  Push $R9
   DetailPrint "Closing Cyber6 if it is running (in-place upgrade)..."
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM Cyber6.exe'
+  ; Kill ONLY processes whose executable lives under $INSTDIR (UI,
+  ; legacy helper, and cores xray/sing-box/usque/hev). A running core
+  ; holds binaries\geoip.dat open, which made upgrades fail with
+  ; "Error opening file for writing: ...\binaries\geoip.dat" when the
+  ; service stop left a core behind. Generic core names are never
+  ; killed by name alone, so another client's xray.exe is untouched.
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = \"$INSTDIR\\\"; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
   Pop $0
-  ; If the service still has not stopped (stop timed out above), its
-  ; exe stays locked; force it down so the file can be replaced.
-  ; Legacy <=1.0.0 installs ran a separate Cyber6Helper.exe
-  ; service binary. It was stopped above; kill any straggler so
-  ; the file can be removed and the service repointed at
-  ; Cyber6.exe --helper-service in post-install.
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM Cyber6Helper.exe'
-  Pop $0
-  ; Wait (up to ~10 s) until the two exes can be opened for writing,
-  ; i.e. no process still holds them, before NSIS overwrites them.
+  ; Wait (up to ~15 s) until every file we are about to overwrite can
+  ; be opened for writing; re-kill stragglers each round.
   StrCpy $R7 0
   cyber6_unlock_wait:
     StrCpy $1 1
@@ -182,25 +181,43 @@ Function Cyber6CloseForUpgrade
         FileClose $0
       ${EndIf}
     ${EndIf}
+    FindFirst $R8 $R9 "$INSTDIR\binaries\*.*"
+    cyber6_bin_loop:
+      StrCmp $R9 "" cyber6_bin_done
+      StrCmp $R9 "." cyber6_bin_next
+      StrCmp $R9 ".." cyber6_bin_next
+      ClearErrors
+      FileOpen $0 "$INSTDIR\binaries\$R9" a
+      ${If} ${Errors}
+        StrCpy $1 0
+      ${Else}
+        FileClose $0
+      ${EndIf}
+      cyber6_bin_next:
+      FindNext $R8 $R9
+      Goto cyber6_bin_loop
+    cyber6_bin_done:
+    FindClose $R8
     ${If} $1 = 1
       Goto cyber6_unlock_done
     ${EndIf}
     IntOp $R7 $R7 + 1
-    ${If} $R7 >= 20
-      DetailPrint "WARNING: Cyber6 files still locked after 10 seconds; continuing anyway."
+    ${If} $R7 >= 30
+      DetailPrint "WARNING: Cyber6 files still locked after 15 seconds; continuing anyway."
       Goto cyber6_unlock_done
     ${EndIf}
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = \"$INSTDIR\\\"; Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"'
+    Pop $0
     Sleep 500
     Goto cyber6_unlock_wait
   cyber6_unlock_done:
+  Pop $R9
+  Pop $R8
   Pop $R7
   Pop $1
   Pop $0
 FunctionEnd
 
-; Upgrade path: stop a running helper and close the app before
-; files are replaced. No uninstall step is ever shown or needed;
-; the custom template (nsis/installer.nsi) has no reinstall page.
 !macro NSIS_HOOK_PREINSTALL
   Call Cyber6StopService
   Call Cyber6CloseForUpgrade
