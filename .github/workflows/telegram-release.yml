@@ -89,13 +89,13 @@ jobs:
           lines = [f"<b>{html.escape(title)}</b>", "", "What's new:"]
           lines += [html.escape(b) for b in en]
           if platform == "Android":
-              lines += ["", "⚠️ Play Protect: More details ← Install anyway"]
+              lines += ["", "⚠️ If Play Protect warns you, tap More details, then Install anyway"]
           lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
                     "", "تغییرات این نسخه:"]
           lines += [html.escape(b) for b in fa]
           lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱"]
           if platform == "Android":
-              lines += ["", "⚠️ پلی‌پروتکت: More details ← Install anyway"]
+              lines += ["", "⚠️ اگه هشدار Play Protect اومد، روی More details بزن و بعد Install anyway رو انتخاب کن"]
           lines += ["",
                     f'<a href="{universal}">Download | دانلود</a>',
                     f'<a href="https://github.com/{repo}">Project | پروژه</a>',
