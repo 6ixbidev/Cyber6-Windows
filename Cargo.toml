@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/cyber6-core", "crates/cyber6-helper", "src-tauri"]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.6"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

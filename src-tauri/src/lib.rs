@@ -10,12 +10,14 @@
 
 use cyber6_core::generate::{generate_singbox, generate_usque, generate_xray, server_endpoint};
 use cyber6_core::health::{
-    connect_claim, join_outcome, recovery_action, ConnState, ConnectClaim, HealthTracker,
-    JoinOutcome, RecoveryAction,
+    connect_claim, join_outcome, pulse_due, recovery_action, recovery_scan_allowed,
+    recovery_scan_retry_in_secs, scan_label, underlying_internet, ConnState, ConnectClaim,
+    FailReason, HealthTracker, JoinOutcome, RecoveryAction, RETRY_COUNTDOWN_SECS,
+    SWITCH_COOLDOWN_SECS,
 };
 use cyber6_core::models::{AppData, Engine, Family, Profile, Settings};
 use cyber6_core::ping::{self, CorePaths, PingOutcome};
-use cyber6_core::scanner::{self, Probe, ScanCandidate, ScanHit};
+use cyber6_core::scanner::{self, ScanCandidate, ScanHit};
 use cyber6_core::smart;
 use cyber6_core::speedtest::{self, CurlStream, SpeedResult, TransportKind};
 use cyber6_core::storage;
@@ -172,8 +174,31 @@ pub fn run_helper_mode() -> Option<i32> {
     }
 }
 
+/// What a health-verdict retry does when its countdown
+/// expires (or the user taps Retry, which skips the countdown
+/// and, for WG/MASQUE, scans/reconnects on demand like
+/// Android `onHealthRetry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    /// V2Ray: yellow Checking + ping the live config again;
+    /// switch only on a confirmed failed ping (SMART on).
+    V2rayRecheck,
+    /// WG/MASQUE tunnel still up: re-evaluate traffic /
+    /// internet / AUTO-SCAN budget; scan only when allowed.
+    WgReevaluate,
+    /// Tunnel is down (switch/scan candidates exhausted):
+    /// dial again (Smart for V2Ray when SMART on, AUTO-SCAN
+    /// connect path for WG/MASQUE).
+    Reconnect,
+}
+
 struct ConnInfo {
     state: ConnState,
+    /// Exact orange-Scanning stage label while
+    /// `state == Scanning`: "Scanning Endpoints" (WG) |
+    /// "Scanning Endpoint" | "Scanning SNI" (MASQUE).
+    /// `None` in every other state.
+    scan_label: Option<String>,
     profile_id: Option<String>,
     proxy_mode: bool,
     health: Option<HealthTracker>,
@@ -225,11 +250,29 @@ struct ConnInfo {
     /// Loopback stats API port of the live core (Xray
     /// StatsService / sing-box clash_api); proxy-mode counters.
     api_port: u16,
-    /// Auto-recoveries used in this connected session (no-download window
-    /// no-download rule); bounded + cooldown, reset on a
-    /// manual connect claim.
-    recoveries_done: u32,
-    last_recovery_at: Option<Instant>,
+    /// Recovery re-scan times per profile (Android
+    /// `recoveryScanAts`): budget 2 per 30 min, 5 min apart;
+    /// a network/operator change bypasses it. Persists across
+    /// sessions like Android's in-memory map.
+    recovery_scan_ats: HashMap<String, Vec<Instant>>,
+    /// Last recovery config switch (Android
+    /// `recoverySwitchAt` + 30 s switch cooldown).
+    last_switch_at: Option<Instant>,
+    /// Named health verdict under the hero title (Android
+    /// `healthFailReason`): no-internet (yellow Checking,
+    /// never switch/scan) vs config-not-answering (red
+    /// Failed). `None` outside a health verdict.
+    fail_reason: Option<FailReason>,
+    /// When the countdown expires and the retry re-checks
+    /// (Android `healthRetryAt`); `None` = manual Retry only.
+    retry_at: Option<Instant>,
+    retry_kind: Option<RetryKind>,
+    /// Card byte total (down+up) when the verdict landed;
+    /// meaningful movement past it proves the tunnel alive.
+    retry_bytes: u64,
+    /// The tunnel is still up behind a Failed verdict
+    /// (Android keeps it up; hero button = Disconnect).
+    fail_tunnel_up: bool,
     /// Last network/operator-change recovery trigger (cooldown
     /// so a flapping link cannot rescan in a loop).
     last_network_change_at: Option<Instant>,
@@ -237,6 +280,17 @@ struct ConnInfo {
     /// (cards/usage freeze honestly instead of mixing in TUN
     /// adapter bytes, which are a different accounting).
     core_counters_failed: bool,
+    /// WG/MASQUE health pulse bookkeeping, scoped to
+    /// `pulse_generation`: last pulse time, TUN byte total at
+    /// that pulse, one pulse in flight at most, and a
+    /// confirmed pulse failure waiting for the status poll to
+    /// land the rescan/Failed verdict. Idle silence alone
+    /// never lands that verdict.
+    pulse_generation: u64,
+    last_pulse_at: Option<Instant>,
+    pulse_bytes: u64,
+    pulse_in_flight: bool,
+    pulse_failed: bool,
 }
 
 /// One in-progress usage session being recorded incrementally.
@@ -257,6 +311,7 @@ impl Default for ConnInfo {
     fn default() -> Self {
         ConnInfo {
             state: ConnState::Disconnected,
+            scan_label: None,
             profile_id: None,
             proxy_mode: false,
             health: None,
@@ -278,10 +333,20 @@ impl Default for ConnInfo {
             connecting_since: None,
             usage: None,
             api_port: 10085,
-            recoveries_done: 0,
-            last_recovery_at: None,
+            recovery_scan_ats: HashMap::new(),
+            last_switch_at: None,
+            fail_reason: None,
+            retry_at: None,
+            retry_kind: None,
+            retry_bytes: 0,
+            fail_tunnel_up: false,
             last_network_change_at: None,
             core_counters_failed: false,
+            pulse_generation: 0,
+            last_pulse_at: None,
+            pulse_bytes: 0,
+            pulse_in_flight: false,
+            pulse_failed: false,
         }
     }
 }
@@ -308,6 +373,9 @@ impl AppState {
 #[serde(rename_all = "camelCase")]
 struct ConnStatus {
     state: ConnState,
+    /// "Scanning Endpoints" | "Scanning Endpoint" |
+    /// "Scanning SNI" while state == "scanning", else null.
+    scan_label: Option<String>,
     profile_id: Option<String>,
     download_bytes: u64,
     upload_bytes: u64,
@@ -320,12 +388,28 @@ struct ConnStatus {
     /// re-pick/resume, so the UI timer resets on protocol or
     /// server change instead of carrying over (v0.2.7).
     session_elapsed_secs: u64,
+    /// Named health reason (`noInternet` / `configDead`)
+    /// while Checking/Failed on a health verdict, else null.
+    fail_reason: Option<FailReason>,
+    /// Seconds until the auto-retry re-check; null = no
+    /// countdown (manual Retry only / no verdict).
+    retry_in_secs: Option<u64>,
+    /// Tunnel still up behind a red Failed verdict.
+    fail_tunnel_up: bool,
+    /// Smart ping-testing phase (hero title); false while
+    /// dialling the ranked candidate (plain Connecting).
+    smart_testing: bool,
 }
 
 impl From<&ConnInfo> for ConnStatus {
     fn from(c: &ConnInfo) -> Self {
         ConnStatus {
             state: c.state,
+            scan_label: if c.state == ConnState::Scanning {
+                c.scan_label.clone()
+            } else {
+                None
+            },
             profile_id: c.profile_id.clone(),
             download_bytes: c.download_bytes,
             upload_bytes: c.upload_bytes,
@@ -333,11 +417,26 @@ impl From<&ConnInfo> for ConnStatus {
             kill_switch_engaged: c.kill_switch_engaged,
             kill_switch_pending: c.kill_switch_pending,
             system_proxy_applied: c.system_proxy_applied,
-            session_elapsed_secs: if c.state == ConnState::Connected {
+            // Scanning/Failed-with-tunnel-up keep the session
+            // clock (recovery rescan / health verdict on a live
+            // session); connect-time Scanning has no started_at
+            // yet and honestly reads 0.
+            session_elapsed_secs: if matches!(
+                c.state,
+                ConnState::Connected | ConnState::Checking | ConnState::Scanning
+            ) || (c.state == ConnState::Failed && c.fail_tunnel_up)
+            {
                 c.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0)
             } else {
                 0
             },
+            fail_reason: c.fail_reason,
+            retry_in_secs: c.retry_at.map(|t| {
+                let ms = t.saturating_duration_since(Instant::now()).as_millis() as u64;
+                ms.div_ceil(1000)
+            }),
+            fail_tunnel_up: c.fail_tunnel_up,
+            smart_testing: c.smart_testing,
         }
     }
 }
@@ -397,6 +496,17 @@ fn merge_helper_log(lines: &[String]) {
 /// user-sent LOG shows exactly how the machine moved (and
 /// which attempt owned it) instead of only the final error.
 fn set_conn_state(conn: &mut ConnInfo, new_state: ConnState, stage: &str) {
+    if new_state != ConnState::Scanning {
+        conn.scan_label = None;
+    }
+    // Any state transition clears the previous health verdict;
+    // a fresh verdict is recorded after landing (set_fail_verdict).
+    if conn.state != new_state {
+        conn.fail_reason = None;
+        conn.retry_at = None;
+        conn.retry_kind = None;
+        conn.fail_tunnel_up = false;
+    }
     if conn.state == new_state {
         return;
     }
@@ -410,6 +520,88 @@ fn set_conn_state(conn: &mut ConnInfo, new_state: ConnState, stage: &str) {
         conn.smart_testing
     ));
     conn.state = new_state;
+}
+
+/// Enter orange Scanning with its exact stage label
+/// (Android v3.0.9 single-stage hero label). Re-entering
+/// Scanning with a new label (Endpoint -> SNI) updates the
+/// label even though the state itself does not change.
+fn set_scanning(conn: &mut ConnInfo, label: &str, stage: &str) {
+    conn.scan_label = Some(label.to_string());
+    if conn.state == ConnState::Scanning {
+        log_stage(format!(
+            "state: Scanning label -> {label} (stage: {stage}; gen {})",
+            conn.generation
+        ));
+        return;
+    }
+    set_conn_state(conn, ConnState::Scanning, stage);
+    conn.scan_label = Some(label.to_string());
+}
+
+/// Record a health verdict on the landed state (call AFTER
+/// the state transition, which clears any previous verdict):
+/// named reason + retry countdown + what the retry does.
+fn set_fail_verdict(
+    conn: &mut ConnInfo,
+    reason: FailReason,
+    retry_in_secs: Option<u64>,
+    kind: RetryKind,
+    tunnel_up: bool,
+) {
+    conn.fail_reason = Some(reason);
+    conn.retry_at = retry_in_secs.map(|secs| Instant::now() + Duration::from_secs(secs));
+    conn.retry_kind = Some(kind);
+    conn.retry_bytes = conn.download_bytes.saturating_add(conn.upload_bytes);
+    conn.fail_tunnel_up = tunnel_up;
+    log_stage(format!(
+        "health verdict: {reason:?}, retry_in {retry_in_secs:?}s, kind {kind:?}, tunnel_up {tunnel_up}"
+    ));
+}
+
+/// Ages (seconds ago) of earlier recovery scans for a profile.
+fn recovery_scan_ages(conn: &ConnInfo, profile_id: &str) -> Vec<u64> {
+    conn.recovery_scan_ats
+        .get(profile_id)
+        .map(|ats| ats.iter().map(|t| t.elapsed().as_secs()).collect())
+        .unwrap_or_default()
+}
+
+/// Stamp a recovery re-scan against the Android budget
+/// (keeps only the newest MAX entries, like Android).
+fn record_recovery_scan(conn: &mut ConnInfo, profile_id: &str) {
+    let ats = conn
+        .recovery_scan_ats
+        .entry(profile_id.to_string())
+        .or_default();
+    ats.push(Instant::now());
+    let excess = ats.len().saturating_sub(2);
+    if excess > 0 {
+        ats.drain(..excess);
+    }
+}
+
+/// Android `hasUnderlyingInternet`: is there a physical
+/// network under the tunnel? No internet = never switch
+/// config / never scan; wait yellow Checking + countdown.
+/// Enumeration failure defaults to true (never block a switch
+/// on a hiccup); non-Windows dev rig has no adapter probe.
+async fn has_underlying_internet() -> bool {
+    #[cfg(not(windows))]
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let adapters = tauri::async_runtime::spawn_blocking(adapter_info)
+            .await
+            .unwrap_or_default();
+        underlying_internet(
+            adapters.physical_gateway.is_some(),
+            adapters.physical_ipv4.is_some(),
+            adapters.mode.as_deref() == Some("Offline"),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1379,6 +1571,26 @@ fn select_profile(state: State<'_, AppState>, id: String) -> Result<(), String> 
     state.persist(&data)
 }
 
+/// Toggle the user pin on a config (Android v3.0.8 pin
+/// icon). Pinned configs sort right after the selected one.
+/// Built-in-sub configs are pinnable; pinning never makes
+/// them exportable. Returns the updated profile (with its
+/// new `pinned` value) and persists immediately, so the pin
+/// survives restart, backup/restore and subscription update.
+#[tauri::command]
+fn toggle_pin(state: State<'_, AppState>, id: String) -> Result<Profile, String> {
+    let mut data = state.data.lock().expect("state lock");
+    let profile = data
+        .profiles
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or("profile not found")?;
+    profile.pinned = !profile.pinned;
+    let updated = profile.clone();
+    state.persist(&data)?;
+    Ok(updated)
+}
+
 #[tauri::command]
 fn delete_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let mut data = state.data.lock().expect("state lock");
@@ -1855,17 +2067,27 @@ async fn claim_session(
                 }
                 ClaimMode::Resume => match conn.state {
                     ConnState::Connected => ConnectClaim::AlreadyConnected,
-                    ConnState::Connecting if conn.owner_active => ConnectClaim::JoinInFlight,
-                    ConnState::Connecting | ConnState::Paused | ConnState::Failed => {
-                        ConnectClaim::Start
+                    ConnState::Connecting | ConnState::Checking | ConnState::Scanning
+                        if conn.owner_active =>
+                    {
+                        ConnectClaim::JoinInFlight
                     }
+                    ConnState::Connecting
+                    | ConnState::Checking
+                    | ConnState::Scanning
+                    | ConnState::Paused
+                    | ConnState::Failed => ConnectClaim::Start,
                     ConnState::Disconnected => {
                         return Err("no paused session to resume".to_string())
                     }
                 },
                 ClaimMode::Switch => match conn.state {
                     ConnState::Connected if same_profile => ConnectClaim::AlreadyConnected,
-                    ConnState::Connecting if conn.owner_active => ConnectClaim::JoinInFlight,
+                    ConnState::Connecting | ConnState::Checking | ConnState::Scanning
+                        if conn.owner_active =>
+                    {
+                        ConnectClaim::JoinInFlight
+                    }
                     _ => ConnectClaim::Start,
                 },
             };
@@ -1887,12 +2109,12 @@ async fn claim_session(
                     }
                     conn.generation += 1;
                     let generation = conn.generation;
-                    if mode == ClaimMode::Smart {
-                        // Reset here, not in the owner: a cancel
-                        // landing between claim and owner start
-                        // must not be cleared.
-                        state.smart_cancel.store(false, Ordering::SeqCst);
-                    }
+                    // Reset here, not in the owner: a cancel
+                    // landing between claim and owner start
+                    // must not be cleared. Fresh attempt only;
+                    // a previous tap-cancel must not poison it.
+                    state.smart_cancel.store(false, Ordering::SeqCst);
+                    state.scan_cancel.store(false, Ordering::SeqCst);
                     conn.owner_active = true;
                     conn.smart_testing = mode == ClaimMode::Smart;
                     if mode != ClaimMode::Resume {
@@ -1900,8 +2122,6 @@ async fn claim_session(
                     }
                     conn.cancel_requested = false;
                     conn.last_error = None;
-                    conn.recoveries_done = 0;
-                    conn.last_recovery_at = None;
                     conn.connecting_since = Some(Instant::now());
                     conn.status_errors = 0;
                     if matches!(mode, ClaimMode::Connect | ClaimMode::Smart) {
@@ -1960,7 +2180,12 @@ async fn claim_session(
                     JOIN_WAIT.as_secs()
                 ));
                 let mut conn = state.conn.lock().expect("conn lock");
-                if conn.generation == joined_gen && conn.state == ConnState::Connecting {
+                if conn.generation == joined_gen
+                    && matches!(
+                        conn.state,
+                        ConnState::Connecting | ConnState::Checking | ConnState::Scanning
+                    )
+                {
                     conn.owner_active = false;
                     conn.smart_testing = false;
                 }
@@ -2086,14 +2311,819 @@ async fn connect_inner(state: &AppState, profile_id: String) -> Result<ConnStatu
     result
 }
 
-/// Dial one profile as the claimed owner of `generation`.
-/// Sets Connected/Failed/Disconnected but does not release
-/// ownership — the caller finishes (Smart probes health and
-/// may fall back to the next candidate under the same gen).
+/// Dial one profile as the claimed owner of `generation`,
+/// honouring connect-time AUTO-SCAN (Android v3.0.9):
+/// MASQUE with AUTO-SCAN on always scans first (Scanning
+/// Endpoint -> Scanning SNI -> blue Connecting -> Connected
+/// on real-traffic validation); WARP scans first only when
+/// its last completed scan is >= 24 h old, otherwise dials
+/// direct (traffic-validated) and scans only after that
+/// direct attempt fails. Every other profile dials direct.
+/// Does not release ownership — the caller finishes.
 async fn connect_owner(
     state: &AppState,
     generation: u64,
     profile_id: &str,
+) -> Result<ConnStatus, String> {
+    let (profile, settings) = {
+        let data = state.data.lock().expect("state lock");
+        let profile = data
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or("profile not found")?;
+        (profile, data.settings.clone())
+    };
+    if !settings.auto_scan || !scanner::is_scanner_profile(&profile) {
+        return connect_owner_direct(state, generation, profile_id, false).await;
+    }
+    if profile.family == Family::Masque {
+        return scan_and_connect(state, generation, profile_id, false).await;
+    }
+    // WARP 24 h direct-first cadence.
+    let scan_due = scanner::auto_scan::should_scan_before_connect(
+        profile.last_scan_at_ms.unwrap_or(0),
+        now_ms(),
+    );
+    if scan_due {
+        return scan_and_connect(state, generation, profile_id, false).await;
+    }
+    log_stage("auto-scan: WARP inside 24h window; direct attempt first (validated)");
+    match connect_owner_direct(
+        state,
+        generation,
+        profile_id,
+        validation_required(&settings),
+    )
+    .await
+    {
+        Ok(status) => Ok(status),
+        Err(e) if e == "cancelled" => Err(e),
+        Err(e) => {
+            if owner_cancelled(state, generation) || !gen_is_current(state, generation) {
+                return Err("cancelled".to_string());
+            }
+            log_stage(format!(
+                "auto-scan: direct WARP attempt failed ({e}); scanning endpoints"
+            ));
+            scan_and_connect(state, generation, profile_id, false).await
+        }
+    }
+}
+
+/// Real-traffic validation is skipped only when the app's own
+/// traffic deliberately does not ride the tunnel (per-process
+/// Only mode) or custom routing could divert/block the probe
+/// (Android direct/scan validation exemptions).
+fn validation_required(settings: &Settings) -> bool {
+    settings.per_process_mode != cyber6_core::models::PerProcessMode::Only
+        && settings.routing_rules.is_empty()
+}
+
+/// Orange Scanning phase + winner dial(s), shared by
+/// connect-time AUTO-SCAN and WG/MASQUE recovery rescan.
+/// Order is fixed (Android v3.0.9): endpoint scan first
+/// (WG label "Scanning Endpoints", MASQUE "Scanning
+/// Endpoint"), MASQUE SNI scan second ("Scanning SNI"), then
+/// blue Connecting, then Connected only after helper
+/// confirmation AND real-traffic validation. A dead winner
+/// silently tries the next scanned endpoint (orange across
+/// the retry); red Failed only when nothing validates.
+/// Recovery (`recovery = true`) never redials the dead
+/// original when the scan finds nothing; connect-time falls
+/// back to the current endpoint once, honestly.
+async fn scan_and_connect(
+    state: &AppState,
+    generation: u64,
+    profile_id: &str,
+    recovery: bool,
+) -> Result<ConnStatus, String> {
+    let (profile, settings) = {
+        let data = state.data.lock().expect("state lock");
+        let profile = data
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or("profile not found")?;
+        (profile, data.settings.clone())
+    };
+    let is_masque = profile.family == Family::Masque;
+    // Scanner probes must egress direct: clear any stale
+    // helper session first (recovery already tore its tunnel
+    // down; this is then a status no-op).
+    hang_up_ras_connections();
+    if let Err(e) = ensure_helper().await {
+        land_failed(state, generation, "auto-scan helper stage failed", &e);
+        return Err(e);
+    }
+    if owner_cancelled(state, generation) || !gen_is_current(state, generation) {
+        return Err("cancelled".to_string());
+    }
+    if let Err(e) = force_clean_stale_helper(state, generation).await {
+        if owner_cancelled(state, generation) {
+            return Err("cancelled".to_string());
+        }
+        land_failed(
+            state,
+            generation,
+            "auto-scan stale-session stage failed",
+            &e,
+        );
+        return Err(e);
+    }
+    // A tap-cancel landing during helper prep/force-clean must
+    // survive: never clear scan_cancel over a requested cancel
+    // (that ran the full scan and connected anyway).
+    if owner_cancelled(state, generation) || !gen_is_current(state, generation) {
+        return Err("cancelled".to_string());
+    }
+    state.scan_cancel.store(false, Ordering::SeqCst);
+    {
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.generation != generation || conn.cancel_requested {
+            return Err("cancelled".to_string());
+        }
+        conn.profile_id = Some(profile_id.to_string());
+        set_scanning(
+            &mut conn,
+            scan_label(profile.family, false),
+            if recovery {
+                "recovery rescan: endpoint scan"
+            } else {
+                "auto-scan: endpoint scan"
+            },
+        );
+    }
+    log_stage(format!(
+        "auto-scan: {} endpoint scan started (recovery {recovery})",
+        if is_masque { "MASQUE" } else { "WARP" }
+    ));
+    let ranked = run_endpoint_scan(state, generation, &profile).await;
+    if owner_cancelled(state, generation) || !gen_is_current(state, generation) {
+        return Err("cancelled".to_string());
+    }
+    log_stage(format!(
+        "auto-scan: endpoint scan done, {} responder(s)",
+        ranked.len()
+    ));
+    // MASQUE: SNI scan SECOND, always (on the winning
+    // endpoint, else the current one), before Connecting.
+    let mut sni_winner: Option<String> = None;
+    if is_masque {
+        {
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation {
+                set_scanning(
+                    &mut conn,
+                    scan_label(Family::Masque, true),
+                    "auto-scan: SNI scan",
+                );
+            }
+        }
+        let endpoint = ranked.first().cloned().unwrap_or(ScanCandidate {
+            ip: profile.server.clone(),
+            port: profile.port,
+        });
+        sni_winner = run_sni_scan(state, generation, &profile, &endpoint).await;
+        if owner_cancelled(state, generation) || !gen_is_current(state, generation) {
+            return Err("cancelled".to_string());
+        }
+        // The Windows MASQUE probe is transport-only: for h2
+        // the TLS handshake really validates the SNI, for h3
+        // QUIC version-negotiation does not test SNI at all.
+        // Applying an unvalidated SNI could break the real
+        // CONNECT-IP handshake, so h3 keeps its current SNI
+        // (Android's library probe validates; ours cannot).
+        let is_h2 = profile
+            .params
+            .get("transport")
+            .is_some_and(|v| v.eq_ignore_ascii_case("h2"));
+        match (&sni_winner, is_h2) {
+            (Some(sni), true) => log_stage(format!(
+                "auto-scan: MASQUE SNI winner {sni} (TLS-validated)"
+            )),
+            (Some(sni), false) => {
+                log_stage(format!(
+                    "auto-scan: MASQUE SNI scan fastest {sni} not applied                      (h3 transport probe cannot validate SNI; keeping current)"
+                ));
+                sni_winner = None;
+            }
+            (None, _) => log_stage("auto-scan: MASQUE SNI scan found no responder"),
+        }
+    }
+    // A completed scan starts the next 24 h direct window,
+    // whether or not any endpoint answered (Android).
+    stamp_last_scan(state, profile_id);
+    if ranked.is_empty() && recovery {
+        let message = "connection failed: rescan found no working endpoint".to_string();
+        land_failed(state, generation, "recovery rescan found nothing", &message);
+        return Err(message);
+    }
+    // Blue Connecting, then Connected on validation proof.
+    // Attempt = (endpoint to apply, SNI to apply). A scanned
+    // SNI only proved a TLS ServerHello (h2) — the real
+    // CONNECT-IP handshake can still reject it, so after the
+    // scanned attempts we retry the best endpoint with the
+    // profile's original SNI, then the original endpoint+SNI
+    // (connect-time only): a scan must never leave MASQUE
+    // less connectable than before it ran.
+    let original_sni = profile
+        .params
+        .get("sni")
+        .cloned()
+        .filter(|v| !v.trim().is_empty());
+    let mut attempts: Vec<(Option<ScanCandidate>, Option<String>)> = if ranked.is_empty() {
+        log_stage("auto-scan: no responder; dialling current endpoint once");
+        vec![(None, sni_winner.clone())]
+    } else {
+        ranked
+            .iter()
+            .take(3)
+            .cloned()
+            .map(|c| (Some(c), sni_winner.clone()))
+            .collect()
+    };
+    if is_masque && sni_winner.is_some() && sni_winner != original_sni {
+        // Explicit SNI (default when the profile had none):
+        // apply_winner leaves the stored SNI untouched on
+        // None, which would keep the scanned SNI here.
+        let restore_sni = Some(
+            original_sni
+                .clone()
+                .unwrap_or_else(|| "consumer-masque.cloudflareclient.com".to_string()),
+        );
+        if let Some(best) = ranked.first() {
+            attempts.push((Some(best.clone()), restore_sni.clone()));
+        }
+        if !recovery {
+            attempts.push((
+                Some(ScanCandidate {
+                    ip: profile.server.clone(),
+                    port: profile.port,
+                }),
+                restore_sni,
+            ));
+        }
+    }
+    // Connect-time fallback to the pre-scan endpoint ALWAYS
+    // (not only when a scanned SNI was applied): the MASQUE
+    // probe is transport-only, so scanned responders can all
+    // fail the real CONNECT-IP handshake/validation — for H3
+    // the SNI winner is dropped above, which previously left
+    // no fallback at all and the scan made MASQUE strictly
+    // less connectable than before it ran. Recovery never
+    // redials the stalled original.
+    if !recovery && !ranked.is_empty() {
+        let original = ScanCandidate {
+            ip: profile.server.clone(),
+            port: profile.port,
+        };
+        let restore_sni = if is_masque {
+            Some(
+                original_sni
+                    .clone()
+                    .unwrap_or_else(|| "consumer-masque.cloudflareclient.com".to_string()),
+            )
+        } else {
+            None
+        };
+        if !attempts
+            .iter()
+            .any(|(c, s)| c.as_ref() == Some(&original) && s == &restore_sni)
+        {
+            attempts.push((Some(original), restore_sni));
+        }
+    }
+    let mut last_error = String::new();
+    for (index, (candidate, attempt_sni)) in attempts.iter().enumerate() {
+        if owner_cancelled(state, generation) || !gen_is_current(state, generation) {
+            return Err("cancelled".to_string());
+        }
+        if let Some(candidate) = candidate {
+            apply_scan_result(state, profile_id, candidate, attempt_sni.as_deref());
+            log_stage(format!(
+                "auto-scan: dialling scanned endpoint {}:{} (attempt {})",
+                candidate.ip,
+                candidate.port,
+                index + 1
+            ));
+        } else if let Some(sni) = attempt_sni {
+            // No endpoint winner but a validated SNI: apply it
+            // to the current endpoint.
+            let current = ScanCandidate {
+                ip: profile.server.clone(),
+                port: profile.port,
+            };
+            apply_scan_result(state, profile_id, &current, Some(sni));
+        }
+        match connect_owner_direct(
+            state,
+            generation,
+            profile_id,
+            validation_required(&settings),
+        )
+        .await
+        {
+            Ok(status) => return Ok(status),
+            Err(e) if e == "cancelled" => return Err(e),
+            Err(e) => {
+                log_stage(format!(
+                    "auto-scan: endpoint attempt {} failed: {e}",
+                    index + 1
+                ));
+                last_error = e;
+                if index + 1 < attempts.len() {
+                    // Orange Scanning across the silent retry to
+                    // the next scanned endpoint (Android v3.0.8).
+                    let mut conn = state.conn.lock().expect("conn lock");
+                    if conn.generation == generation {
+                        set_scanning(
+                            &mut conn,
+                            scan_label(profile.family, false),
+                            "auto-scan: next scanned endpoint",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let message = if recovery {
+        format!("connection failed: rescan/reconnect failed ({last_error})")
+    } else {
+        format!("connection failed: auto-scan connect failed ({last_error})")
+    };
+    land_failed(state, generation, "auto-scan connect failed", &message);
+    Err(message)
+}
+
+/// Stamp `last_scan_at_ms` on a completed scan (persisted).
+fn stamp_last_scan(state: &AppState, profile_id: &str) {
+    let mut data = state.data.lock().expect("state lock");
+    if let Some(profile) = data.profiles.iter_mut().find(|p| p.id == profile_id) {
+        profile.last_scan_at_ms = Some(now_ms());
+        let _ = state.persist(&data);
+    }
+}
+
+/// Persist a scanned endpoint (+ validated SNI) into the profile.
+fn apply_scan_result(
+    state: &AppState,
+    profile_id: &str,
+    candidate: &ScanCandidate,
+    sni: Option<&str>,
+) {
+    let mut data = state.data.lock().expect("state lock");
+    if let Some(index) = data.profiles.iter().position(|p| p.id == profile_id) {
+        let mut updated = scanner::apply_winner(&data.profiles[index], candidate, sni);
+        updated.last_scan_at_ms = Some(now_ms());
+        data.profiles[index] = updated;
+        let _ = state.persist(&data);
+    }
+}
+
+/// Adaptive endpoint scan (Android waves): wave 1 pins the
+/// current endpoint first, follow-up waves run while fewer
+/// than 3 responders and budget remains, early stop at 5
+/// responders, top-3 retest scoring. 30 s auto budget total.
+/// Returns responders ranked best-first.
+async fn run_endpoint_scan(
+    state: &AppState,
+    generation: u64,
+    profile: &Profile,
+) -> Vec<ScanCandidate> {
+    let cancel = state.scan_cancel.clone();
+    let cores = core_paths();
+    let scan_profile = profile.clone();
+    let ranked = tauri::async_runtime::spawn_blocking(move || {
+        use std::collections::{HashMap, HashSet};
+        let started = Instant::now();
+        let budget = Duration::from_millis(scanner::adaptive::AUTO_BUDGET_MS);
+        let is_masque = scan_profile.family == Family::Masque;
+        let current = ScanCandidate {
+            ip: scan_profile.server.clone(),
+            port: scan_profile.port,
+        };
+        let mut planned: HashSet<ScanCandidate> = HashSet::new();
+        let mut hits: HashMap<ScanCandidate, u32> = HashMap::new();
+        for wave in 1..=scanner::adaptive::MAX_WAVES {
+            if cancel.load(Ordering::SeqCst) || started.elapsed() >= budget {
+                break;
+            }
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0xC6)
+                ^ (wave as u64).wrapping_mul(0x9E37_79B9);
+            let mut rng = scanner::Rng::new(seed);
+            let responders: Vec<ScanCandidate> = hits.keys().cloned().collect();
+            let count = scanner::adaptive::auto_wave_count(wave);
+            let candidates = if is_masque {
+                scanner::masque_wave(
+                    wave,
+                    count,
+                    &mut rng,
+                    "",
+                    &planned,
+                    std::slice::from_ref(&current),
+                    &responders,
+                )
+            } else {
+                scanner::warp_wave(
+                    wave,
+                    count,
+                    &mut rng,
+                    "",
+                    &planned,
+                    std::slice::from_ref(&current),
+                    &responders,
+                )
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            planned.extend(candidates.iter().cloned());
+            let timeout_ms = if is_masque {
+                scanner::adaptive::masque_timeout_ms(wave, true)
+            } else {
+                scanner::adaptive::wireguard_timeout_ms(wave, true)
+            };
+            let remaining = budget.saturating_sub(started.elapsed());
+            let wave_hits = if is_masque {
+                scanner::scan_wave(
+                    &scanner::UsqueProbe,
+                    &scan_profile,
+                    &candidates,
+                    None,
+                    timeout_ms,
+                    remaining,
+                    &cancel,
+                )
+            } else {
+                let probe = scanner::SingBoxProbe {
+                    cores: cores.clone(),
+                };
+                scanner::scan_wave(
+                    &probe,
+                    &scan_profile,
+                    &candidates,
+                    None,
+                    timeout_ms,
+                    remaining,
+                    &cancel,
+                )
+            };
+            for hit in wave_hits {
+                if let Some(ms) = hit.outcome.delay_ms() {
+                    hits.entry(hit.candidate).or_insert(ms);
+                }
+            }
+            if hits.len() >= scanner::adaptive::AUTO_EARLY_STOP_RESPONDERS {
+                break;
+            }
+            if !scanner::adaptive::should_run_next_wave(
+                wave,
+                hits.len(),
+                started.elapsed().as_millis() as u64,
+                scanner::adaptive::AUTO_BUDGET_MS,
+            ) {
+                break;
+            }
+        }
+        let mut ranked: Vec<(u32, ScanCandidate)> =
+            hits.into_iter().map(|(c, ms)| (ms, c)).collect();
+        ranked.sort_by_key(|(ms, _)| *ms);
+        // Retest the top 3 and rank by the penalised score.
+        if scanner::adaptive::should_retest(
+            ranked.len(),
+            started.elapsed().as_millis() as u64,
+            scanner::adaptive::AUTO_BUDGET_MS,
+        ) && !cancel.load(Ordering::SeqCst)
+        {
+            let top: Vec<ScanCandidate> = ranked.iter().take(3).map(|(_, c)| c.clone()).collect();
+            let timeout_ms = if is_masque {
+                scanner::adaptive::masque_timeout_ms(1, true)
+            } else {
+                scanner::adaptive::wireguard_timeout_ms(1, true)
+            };
+            let remaining = budget.saturating_sub(started.elapsed());
+            let retest = if is_masque {
+                scanner::scan_wave(
+                    &scanner::UsqueProbe,
+                    &scan_profile,
+                    &top,
+                    None,
+                    timeout_ms,
+                    remaining,
+                    &cancel,
+                )
+            } else {
+                let probe = scanner::SingBoxProbe { cores };
+                scanner::scan_wave(
+                    &probe,
+                    &scan_profile,
+                    &top,
+                    None,
+                    timeout_ms,
+                    remaining,
+                    &cancel,
+                )
+            };
+            let retest_ms: std::collections::HashMap<ScanCandidate, Option<u32>> = retest
+                .into_iter()
+                .map(|h| (h.candidate, h.outcome.delay_ms()))
+                .collect();
+            for (ms, candidate) in ranked.iter_mut().take(3) {
+                if let Some(outcome) = retest_ms.get(candidate) {
+                    *ms = scanner::adaptive::retest_score(*ms, *outcome);
+                }
+            }
+            ranked.sort_by_key(|(ms, _)| *ms);
+        }
+        ranked.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let _ = generation;
+    ranked
+}
+
+/// MASQUE SNI scan: every candidate SNI probed against the
+/// endpoint, fastest responder wins (Android auto SNI scan).
+async fn run_sni_scan(
+    state: &AppState,
+    generation: u64,
+    profile: &Profile,
+    endpoint: &ScanCandidate,
+) -> Option<String> {
+    let cancel = state.scan_cancel.clone();
+    let scan_profile = profile.clone();
+    let endpoint = endpoint.clone();
+    let winner = tauri::async_runtime::spawn_blocking(move || {
+        let snis = scanner::sni_candidates(scan_profile.params.get("sni").map(|s| s.as_str()));
+        let rows = scanner::scan_sni_progress(
+            &scanner::UsqueProbe,
+            &scan_profile,
+            &endpoint,
+            &snis,
+            6_000,
+            &cancel,
+            &|_, _| {},
+        );
+        rows.into_iter()
+            .find(|(_, outcome)| outcome.delay_ms().is_some())
+            .map(|(sni, _)| sni)
+    })
+    .await
+    .unwrap_or_default();
+    let _ = generation;
+    winner
+}
+
+/// Real HTTPS traffic through the just-started tunnel
+/// (Android `directTunnelTrafficOk`): generate_204 must
+/// answer 204 via the tunnel transport. Helper "Up" alone
+/// is not proof — WireGuard reports up with a dead peer.
+async fn tunnel_traffic_ok(state: &AppState, generation: u64) -> bool {
+    if owner_cancelled(state, generation) {
+        return false;
+    }
+    let (profile_id, socks_port, proxy_mode) = {
+        let conn = state.conn.lock().expect("conn lock");
+        (conn.profile_id.clone(), conn.socks_port, conn.proxy_mode)
+    };
+    let engine = profile_id.as_ref().and_then(|id| {
+        let data = state.data.lock().expect("state lock");
+        data.profiles
+            .iter()
+            .find(|p| &p.id == id)
+            .map(|p| p.engine())
+    });
+    let via_socks = proxy_mode || engine == Some(Engine::Xray);
+    let adapters = tauri::async_runtime::spawn_blocking(adapter_info)
+        .await
+        .unwrap_or_default();
+    let mut transports: Vec<Option<String>> = Vec::new();
+    if !via_socks {
+        if let Some(ip) = &adapters.tunnel_ipv4 {
+            transports.push(Some(ip.clone()));
+        }
+        if let Some(name) = &adapters.tunnel_name {
+            if !transports
+                .iter()
+                .any(|t| t.as_deref() == Some(name.as_str()))
+            {
+                transports.push(Some(name.clone()));
+            }
+        }
+    }
+    transports.push(None);
+    let cancel = state.scan_cancel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // MASQUE/WG session establishment lags adapter-up:
+        // retry rounds for ~15 s before declaring the endpoint
+        // dead (a single 2.5 s pass tore down healthy tunnels).
+        for round in 0..5 {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if round > 0 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            for transport in &transports {
+                // IP-literal first: no DNS involved, so a
+                // resolver still answering on the physical
+                // adapter (or a filtered answer) cannot make a
+                // healthy tunnel look dead. 1.1.1.1's cert is
+                // valid for the literal; trace answers 200.
+                for (url, expected) in [
+                    ("https://1.1.1.1/cdn-cgi/trace", 200u16),
+                    ("https://www.gstatic.com/generate_204", 204),
+                    ("https://cp.cloudflare.com/generate_204", 204),
+                ] {
+                    let req = net::HttpRequest {
+                        method: "GET".to_string(),
+                        url: url.to_string(),
+                        headers: vec![("User-Agent".to_string(), "Cyber6-Windows".to_string())],
+                        body: None,
+                        timeout: Duration::from_millis(2_500),
+                        proxy: Some(if via_socks {
+                            format!("socks5h://127.0.0.1:{socks_port}")
+                        } else {
+                            String::new()
+                        }),
+                        follow_redirects: false,
+                        ipv4_only: true,
+                        interface: transport.clone(),
+                    };
+                    match net::https(&req) {
+                        Ok((status, _)) if status == expected => {
+                            log_stage(format!(
+                                "validation: real tunnel traffic OK via {} ({url})",
+                                transport.as_deref().unwrap_or("unbound")
+                            ));
+                            return true;
+                        }
+                        Ok((status, _)) => {
+                            if round == 4 {
+                                log_stage(format!(
+                                    "validation: {url} via {} answered HTTP {status}, \
+                                     expected {expected}",
+                                    transport.as_deref().unwrap_or("unbound")
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if round == 4 {
+                                log_stage(format!(
+                                    "validation: {url} via {} failed: {e}",
+                                    transport.as_deref().unwrap_or("unbound")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        log_stage("validation: no real traffic through tunnel on any transport");
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// WG/MASQUE health-pulse verdict. `Dead` requires every
+/// bound-transport request to fail; `Inconclusive` (tunnel
+/// adapter not identifiable) must never fail/rescan a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PulseOutcome {
+    Alive,
+    Dead,
+    Inconclusive,
+}
+
+/// One small in-tunnel request, bound to the tunnel adapter
+/// only (never unbound, so it cannot egress direct and fake
+/// health). IP-literal first: no DNS can make a healthy
+/// tunnel look dead. Two independent endpoints must both
+/// fail before the pulse calls the config dead.
+async fn tunnel_pulse() -> PulseOutcome {
+    let adapters = tauri::async_runtime::spawn_blocking(adapter_info)
+        .await
+        .unwrap_or_default();
+    let mut transports: Vec<String> = Vec::new();
+    if let Some(ip) = &adapters.tunnel_ipv4 {
+        transports.push(ip.clone());
+    }
+    if let Some(name) = &adapters.tunnel_name {
+        if !transports.iter().any(|t| t == name) {
+            transports.push(name.clone());
+        }
+    }
+    if transports.is_empty() {
+        return PulseOutcome::Inconclusive;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        for transport in &transports {
+            for (url, expected) in [
+                ("https://1.1.1.1/cdn-cgi/trace", 200u16),
+                ("https://cp.cloudflare.com/generate_204", 204),
+            ] {
+                let req = net::HttpRequest {
+                    method: "GET".to_string(),
+                    url: url.to_string(),
+                    headers: vec![("User-Agent".to_string(), "Cyber6-Windows".to_string())],
+                    body: None,
+                    timeout: Duration::from_millis(2_500),
+                    proxy: Some(String::new()),
+                    follow_redirects: false,
+                    ipv4_only: true,
+                    interface: Some(transport.clone()),
+                };
+                if matches!(net::https(&req), Ok((status, _)) if status == expected) {
+                    return PulseOutcome::Alive;
+                }
+            }
+        }
+        PulseOutcome::Dead
+    })
+    .await
+    .unwrap_or(PulseOutcome::Inconclusive)
+}
+
+/// Claim and spawn a health pulse for `generation` if none is
+/// in flight. Success resets the idle clocks (session stays
+/// Connected, however long the user idles); a confirmed
+/// failure only *arms* `pulse_failed` — the next status poll
+/// lands the existing rescan/Failed verdict, so all verdict
+/// ordering (no-internet yellow, AUTO-SCAN gating, budget)
+/// stays in one place.
+fn spawn_health_pulse(app: tauri::AppHandle, generation: u64, tun_bytes: u64) {
+    {
+        let state = app.state::<AppState>();
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.generation != generation || conn.state != ConnState::Connected {
+            return;
+        }
+        if conn.pulse_generation == generation && conn.pulse_in_flight {
+            return;
+        }
+        conn.pulse_generation = generation;
+        conn.pulse_in_flight = true;
+        conn.pulse_failed = false;
+        conn.last_pulse_at = Some(Instant::now());
+        conn.pulse_bytes = tun_bytes;
+    }
+    tauri::async_runtime::spawn(async move {
+        let outcome = tunnel_pulse().await;
+        let state = app.state::<AppState>();
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.generation != generation || conn.pulse_generation != generation {
+            return;
+        }
+        conn.pulse_in_flight = false;
+        conn.last_pulse_at = Some(Instant::now());
+        match outcome {
+            PulseOutcome::Alive => {
+                let elapsed = conn.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                if let Some(health) = conn.health.as_mut() {
+                    health.note_probe_success(elapsed);
+                }
+            }
+            PulseOutcome::Dead => {
+                if let Some(health) = conn.health.as_mut() {
+                    health.note_probe_failure();
+                }
+                conn.pulse_failed = true;
+                log_stage(
+                    "health pulse: in-tunnel request failed on every endpoint;                      config judged dead (idle silence alone never does this)"
+                        .to_string(),
+                );
+            }
+            PulseOutcome::Inconclusive => {
+                log_stage(
+                    "health pulse: tunnel adapter not identifiable;                      inconclusive, session kept Connected"
+                        .to_string(),
+                );
+            }
+        }
+    });
+}
+
+/// Dial one profile directly as the claimed owner of
+/// `generation`. Sets Connected/Failed but does not release
+/// ownership — the caller finishes (Smart probes health and
+/// may fall back to the next candidate under the same gen).
+/// With `validate`, Connected is shown only after real
+/// tunnel traffic proves the endpoint alive; a validation
+/// failure tears the tunnel down and errors without landing
+/// red, so the caller can try the next scanned endpoint.
+async fn connect_owner_direct(
+    state: &AppState,
+    generation: u64,
+    profile_id: &str,
+    validate: bool,
 ) -> Result<ConnStatus, String> {
     let (profile, settings) = {
         let data = state.data.lock().expect("state lock");
@@ -2237,6 +3267,30 @@ async fn connect_owner(
             // cleared in the helper's prepare; tell running
             // apps to re-read WinINET settings.
             broadcast_proxy_change();
+            if validate {
+                // No false Connected: helper Up + real tunnel
+                // traffic, or this endpoint is dead and the
+                // caller tries the next scanned one. State
+                // stays Connecting/Scanning throughout.
+                if !tunnel_traffic_ok(state, generation).await {
+                    force_stop_helper(
+                        state,
+                        "connect validation failure teardown",
+                        Some(generation),
+                    )
+                    .await;
+                    if owner_cancelled(state, generation) {
+                        return Err("cancelled".to_string());
+                    }
+                    return Err(
+                        "tunnel validation failed: no real traffic through tunnel".to_string()
+                    );
+                }
+                if owner_cancelled(state, generation) {
+                    force_stop_helper(state, "connect cancel", Some(generation)).await;
+                    return Err("cancelled".to_string());
+                }
+            }
             begin_usage(state, &profile);
             let mut conn = state.conn.lock().expect("conn lock");
             conn.kill_switch_engaged = response.kill_switch_engaged;
@@ -2310,6 +3364,7 @@ async fn connect_owner(
 #[tauri::command]
 async fn request_disconnect(state: State<'_, AppState>) -> Result<ConnStatus, String> {
     state.smart_cancel.store(true, Ordering::SeqCst);
+    state.scan_cancel.store(true, Ordering::SeqCst);
     let generation = {
         let mut conn = state.conn.lock().expect("conn lock");
         if conn.owner_active && conn.state != ConnState::Connected {
@@ -2356,67 +3411,6 @@ async fn request_disconnect(state: State<'_, AppState>) -> Result<ConnStatus, St
     Ok(ConnStatus::from(&*conn))
 }
 
-/// Lightweight in-tunnel liveness probe (v0.2.9): before the
-/// download-health rule may red-fail a session, prove whether
-/// the tunnel still carries traffic. An idle user (nothing
-/// downloading) or a stalled counter source freezes the download
-/// counter on a perfectly live tunnel — that produced the
-/// ~5-minute Connection failed. The probe reuses the exit-lookup
-/// transports (SOCKS for Xray, tunnel-bound for MASQUE/WG); an
-/// answer egressing direct (same IP as the direct network) is
-/// NOT proof of tunnel life.
-async fn health_probe(state: &AppState) -> bool {
-    let (profile_id, socks_port) = {
-        let conn = state.conn.lock().expect("conn lock");
-        (conn.profile_id.clone(), conn.socks_port)
-    };
-    let engine = profile_id.as_ref().and_then(|id| {
-        let data = state.data.lock().expect("state lock");
-        data.profiles
-            .iter()
-            .find(|p| &p.id == id)
-            .map(|p| p.engine())
-    });
-    let via_socks = engine == Some(Engine::Xray);
-    let adapters = tauri::async_runtime::spawn_blocking(adapter_info)
-        .await
-        .unwrap_or_default();
-    let direct_ip = network_info_cache()
-        .lock()
-        .expect("network info cache lock")
-        .direct_ip
-        .clone();
-    let mut transports: Vec<Option<String>> = Vec::new();
-    if !via_socks {
-        if let Some(ip) = &adapters.tunnel_ipv4 {
-            transports.push(Some(ip.clone()));
-        }
-        if let Some(name) = &adapters.tunnel_name {
-            transports.push(Some(name.clone()));
-        }
-    }
-    transports.push(None);
-    tauri::async_runtime::spawn_blocking(move || {
-        for transport in &transports {
-            if let Some(geo) = fetch_geo(via_socks, socks_port, true, transport.clone()) {
-                if direct_ip.is_some() && geo.ip.as_deref() == direct_ip.as_deref() {
-                    continue;
-                }
-                log_stage(format!(
-                    "health probe: tunnel alive via {} (exit {})",
-                    transport.as_deref().unwrap_or("unbound"),
-                    geo.country_code.as_deref().unwrap_or("??")
-                ));
-                return true;
-            }
-        }
-        log_stage("health probe: no in-tunnel answer on any transport");
-        false
-    })
-    .await
-    .unwrap_or(false)
-}
-
 /// Health tracker with the family no-download window
 /// (15 s V2Ray / 10 s WireGuard/MASQUE).
 fn health_for_profile(state: &AppState, profile_id: Option<&str>) -> HealthTracker {
@@ -2446,6 +3440,23 @@ enum RecoveryTrigger {
     NetworkChange,
 }
 
+/// Typed recovery verdict (Android health state machine):
+/// no-internet waits yellow without switching/scanning;
+/// config-dead lands red with a named reason + countdown,
+/// keeping the tunnel up when it still is.
+enum RecoveryOutcome {
+    Connected,
+    Cancelled,
+    NoInternet,
+    ConfigDead {
+        error: String,
+        /// Auto-retry at countdown expiry (false = manual
+        /// Retry only, e.g. a rescan that found nothing).
+        auto_retry: bool,
+        tunnel_up: bool,
+    },
+}
+
 async fn recovery_owner(
     app: tauri::AppHandle,
     generation: u64,
@@ -2454,16 +3465,27 @@ async fn recovery_owner(
     trigger: RecoveryTrigger,
 ) {
     let state = app.state::<AppState>();
-    let result = recovery_run(&state, generation, &profile_id, action, trigger).await;
-    match &result {
-        Ok(()) => finish_owner(
+    let family = {
+        let data = state.data.lock().expect("state lock");
+        data.profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .map(|p| p.family)
+    };
+    let recheck_kind = if family == Some(Family::V2ray) {
+        RetryKind::V2rayRecheck
+    } else {
+        RetryKind::WgReevaluate
+    };
+    match recovery_run(&state, generation, &profile_id, action, trigger).await {
+        RecoveryOutcome::Connected => finish_owner(
             &state,
             generation,
             ConnState::Connected,
             "auto-recovery succeeded",
             None,
         ),
-        Err(e) if e == "cancelled" => {
+        RecoveryOutcome::Cancelled => {
             force_stop_helper(&state, "auto-recovery cancel", Some(generation)).await;
             finish_owner(
                 &state,
@@ -2473,16 +3495,57 @@ async fn recovery_owner(
                 None,
             );
         }
-        Err(e) => {
-            force_stop_helper(&state, "auto-recovery failure", Some(generation)).await;
-            finalize_usage(&state, None);
+        RecoveryOutcome::NoInternet => {
+            // Yellow Checking, tunnel stays up, no switch/scan
+            // while the network is gone; countdown re-checks.
+            finish_owner(
+                &state,
+                generation,
+                ConnState::Checking,
+                "checking: no internet, waiting for network",
+                None,
+            );
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation && conn.state == ConnState::Checking {
+                set_fail_verdict(
+                    &mut conn,
+                    FailReason::NoInternet,
+                    Some(RETRY_COUNTDOWN_SECS),
+                    recheck_kind,
+                    true,
+                );
+            }
+        }
+        RecoveryOutcome::ConfigDead {
+            error,
+            auto_retry,
+            tunnel_up,
+        } => {
+            if !tunnel_up {
+                force_stop_helper(&state, "auto-recovery failure", Some(generation)).await;
+                finalize_usage(&state, None);
+            }
             finish_owner(
                 &state,
                 generation,
                 ConnState::Failed,
-                "auto-recovery found nothing working; connectable",
-                Some(e.clone()),
+                "connection failed: config not answering",
+                Some(error),
             );
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation && conn.state == ConnState::Failed {
+                set_fail_verdict(
+                    &mut conn,
+                    FailReason::ConfigDead,
+                    auto_retry.then_some(RETRY_COUNTDOWN_SECS),
+                    if tunnel_up {
+                        recheck_kind
+                    } else {
+                        RetryKind::Reconnect
+                    },
+                    tunnel_up,
+                );
+            }
         }
     }
 }
@@ -2493,15 +3556,27 @@ async fn recovery_run(
     profile_id: &str,
     action: RecoveryAction,
     trigger: RecoveryTrigger,
-) -> Result<(), String> {
+) -> RecoveryOutcome {
     let profile = {
         let data = state.data.lock().expect("state lock");
-        data.profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .cloned()
-            .ok_or("profile not found")?
+        match data.profiles.iter().find(|p| p.id == profile_id).cloned() {
+            Some(profile) => profile,
+            None => {
+                return RecoveryOutcome::ConfigDead {
+                    error: "profile not found".to_string(),
+                    auto_retry: false,
+                    tunnel_up: false,
+                }
+            }
+        }
     };
+    // No underlying internet: never switch, never scan
+    // (Android) — yellow Checking + countdown, tunnel up.
+    // Checked before any teardown/ping verdict.
+    if !has_underlying_internet().await {
+        log_stage("recovery: no underlying internet; waiting, no switch/scan".to_string());
+        return RecoveryOutcome::NoInternet;
+    }
     match action {
         RecoveryAction::PingAndMaybeSwitch => {
             log_stage(
@@ -2515,317 +3590,693 @@ async fn recovery_run(
                 }
                 .to_string(),
             );
-            let (selected, group) = {
+            let (selected, group, smart_on) = {
                 let data = state.data.lock().expect("state lock");
                 let group: Vec<Profile> = smart::group_of(&profile, &data.profiles)
                     .into_iter()
                     .cloned()
                     .collect();
-                (profile.clone(), group)
+                (profile.clone(), group, data.settings.smart_connect)
             };
-            let candidates = smart::candidates(&selected, &group);
-            // Pin direct probe routes while the tunnel is up so
-            // probes measure each node, not the live tunnel.
-            let probe_ips = {
-                let to_resolve = candidates.clone();
-                tauri::async_runtime::spawn_blocking(move || resolve_probe_ips(&to_resolve))
-                    .await
-                    .unwrap_or_default()
-            };
-            if !probe_ips.is_empty() {
-                match helper_call_async(Command::PinProbeRoutes {
-                    ips: probe_ips.clone(),
-                })
-                .await
-                {
-                    Ok(resp) if resp.ok => log_stage(format!(
-                        "recovery: pinned {} direct probe route(s)",
-                        probe_ips.len()
-                    )),
-                    Ok(resp) => log_stage(format!(
-                        "recovery: probe pin failed: {}",
-                        resp.error.unwrap_or_else(|| "unknown".into())
-                    )),
-                    Err(e) => log_stage(format!("recovery: probe pin failed: {e}")),
-                }
+            // Yellow Checking ping-tests the live config first;
+            // switch candidates are measured only after a
+            // confirmed failed ping (SMART on), in next-rank
+            // batches of 20 (below).
+            let down_at_start = fetch_session_counters(state).await.map(|(down, _)| down);
+            if owner_cancelled(state, generation) {
+                return RecoveryOutcome::Cancelled;
             }
             state.smart_cancel.store(false, Ordering::SeqCst);
-            let cancel = state.smart_cancel.clone();
-            let cores = core_paths();
-            let ping_candidates = candidates.clone();
-            let outcomes = tauri::async_runtime::spawn_blocking(move || {
-                ping::test_batch(
-                    &ping_candidates,
-                    &cores,
-                    ping::TIMEOUT_MS,
-                    Duration::from_millis(smart::BUDGET_MS),
-                    &cancel,
-                )
-            })
-            .await
-            .map_err(|e| format!("recovery ping task failed: {e}"))?;
-            if !probe_ips.is_empty() {
-                let _ = helper_call_async(Command::UnpinProbeRoutes { ips: probe_ips }).await;
-            }
+            let outcome_map = ping_and_persist(
+                state,
+                std::slice::from_ref(&selected),
+                smart::budget_for(1),
+                true,
+            )
+            .await;
             if owner_cancelled(state, generation) {
-                return Err("cancelled".to_string());
+                return RecoveryOutcome::Cancelled;
             }
-            let outcome_map: HashMap<String, PingOutcome> = outcomes.into_iter().collect();
+            // Healthy verdict helpers: a passing ping, or real
+            // download movement during Checking, keeps the
+            // session Connected on the SAME config (never
+            // switch a working config).
+            let keep_connected = |state: &AppState, why: &str| {
+                log_stage(format!("recovery: {why}; keeping session Connected"));
+                let mut conn = state.conn.lock().expect("conn lock");
+                if conn.generation == generation {
+                    let elapsed = conn.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    if let Some(health) = conn.health.as_mut() {
+                        health.note_probe_success(elapsed);
+                    }
+                    set_conn_state(
+                        &mut conn,
+                        ConnState::Connected,
+                        "checking: current config alive",
+                    );
+                }
+            };
+            if let Some(PingOutcome::Delay { ms }) = outcome_map.get(profile_id) {
+                keep_connected(state, &format!("current config ping OK ({ms} ms)"));
+                return RecoveryOutcome::Connected;
+            }
+            // Download moved during the ping: config is alive.
+            if let (Some(before), Some((after, _))) =
+                (down_at_start, fetch_session_counters(state).await)
             {
-                let mut data = state.data.lock().expect("state lock");
-                for (id, outcome) in &outcome_map {
-                    if let Some(p) = data.profiles.iter_mut().find(|p| &p.id == id) {
-                        match outcome {
-                            PingOutcome::Delay { ms } => p.ping_ms = Some(*ms),
-                            PingOutcome::Failed { .. } => p.ping_ms = None,
-                            PingOutcome::Skipped { .. } => {}
-                        }
-                    }
+                if after.saturating_sub(before) >= 10 * 1024 {
+                    keep_connected(state, "download moved during Checking");
+                    return RecoveryOutcome::Connected;
                 }
-                let _ = state.persist(&data);
             }
-            match outcome_map.get(profile_id) {
-                Some(PingOutcome::Delay { ms }) => {
-                    log_stage(format!(
-                        "recovery: current config ping OK ({ms} ms); keeping session"
-                    ));
-                    let mut conn = state.conn.lock().expect("conn lock");
-                    if conn.generation == generation {
-                        let elapsed = conn.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        if let Some(health) = conn.health.as_mut() {
-                            health.note_probe_success(elapsed);
-                        }
-                        set_conn_state(
-                            &mut conn,
-                            ConnState::Connected,
-                            "recovery: current config alive",
-                        );
-                    }
-                    return Ok(());
-                }
-                other => log_stage(format!(
-                    "recovery: current config ping failed ({other:?}); switching config"
-                )),
-            }
-            // Ranked responders, best first, up to 3 dials.
-            let mut ranked: Vec<(u32, String)> = outcome_map
-                .iter()
-                .filter(|(id, _)| id.as_str() != profile_id)
-                .filter_map(|(id, o)| o.delay_ms().map(|ms| (ms, id.clone())))
-                .collect();
-            ranked.sort();
-            ranked.truncate(3);
-            if ranked.is_empty() {
-                return Err(
-                    "connection failed: no-download window, ping test found no working config"
-                        .to_string(),
-                );
-            }
-            // Close the dead session's usage with a final
-            // sample before the first candidate dial replaces
-            // its core (begin_usage would finalize it blind).
-            let final_counters = fetch_final_counters(state).await;
-            finalize_usage(state, final_counters);
-            let mut last_error = String::new();
-            for (attempt, (ms, id)) in ranked.iter().enumerate() {
+            // One failed ping is not a verdict: confirm once
+            // more after a short beat (Android v3.0.5) while
+            // the hero stays yellow Checking.
+            log_stage("recovery: current config ping failed once; confirming before any verdict");
+            for _ in 0..15 {
+                tokio_sleep_100ms().await;
                 if owner_cancelled(state, generation) {
-                    return Err("cancelled".to_string());
+                    return RecoveryOutcome::Cancelled;
+                }
+            }
+            let confirm = ping_and_persist(
+                state,
+                std::slice::from_ref(&selected),
+                smart::budget_for(1),
+                true,
+            )
+            .await;
+            if owner_cancelled(state, generation) {
+                return RecoveryOutcome::Cancelled;
+            }
+            if let Some(PingOutcome::Delay { ms }) = confirm.get(profile_id) {
+                keep_connected(state, &format!("current config confirm ping OK ({ms} ms)"));
+                return RecoveryOutcome::Connected;
+            }
+            if let (Some(before), Some((after, _))) =
+                (down_at_start, fetch_session_counters(state).await)
+            {
+                if after.saturating_sub(before) >= 10 * 1024 {
+                    keep_connected(state, "download moved during Checking");
+                    return RecoveryOutcome::Connected;
+                }
+            }
+            // Confirmed failed ping: the only red verdict.
+            // Internet may have dropped during Checking:
+            // re-check before any switch (Android).
+            if !has_underlying_internet().await {
+                return RecoveryOutcome::NoInternet;
+            }
+            if !smart_on {
+                // SMART off: stay on the same config, red
+                // Failed + countdown, tunnel stays up.
+                return RecoveryOutcome::ConfigDead {
+                    error: "connection failed: config not answering; Smart Connect off, staying on same config".to_string(),
+                    auto_retry: true,
+                    tunnel_up: true,
+                };
+            }
+            // Switch cooldown (Android 30 s): a just-switched
+            // session is not switched again immediately.
+            {
+                let conn = state.conn.lock().expect("conn lock");
+                if conn
+                    .last_switch_at
+                    .is_some_and(|t| t.elapsed().as_secs() < SWITCH_COOLDOWN_SECS)
+                {
+                    return RecoveryOutcome::ConfigDead {
+                        error: "connection failed: config not answering; switch cooldown"
+                            .to_string(),
+                        auto_retry: true,
+                        tunnel_up: true,
+                    };
+                }
+            }
+            log_stage(
+                "recovery: current config ping failed twice; switching to next ping rank"
+                    .to_string(),
+            );
+            // Switch order: next stored-ping rank after the
+            // current config, wrapping, duplicates skipped,
+            // re-pinged in batches of 20. No stored ping in
+            // the group -> initial whole-group test first,
+            // exactly like Smart Connect.
+            let ranked_group = if smart::needs_initial_full_test(&group) {
+                log_stage(format!(
+                    "recovery switch: no stored ping in group; initial full test of {} config(s)",
+                    group.len()
+                ));
+                let outcomes =
+                    ping_and_persist(state, &group, smart::budget_for(group.len()), true).await;
+                if owner_cancelled(state, generation) {
+                    return RecoveryOutcome::Cancelled;
+                }
+                smart::ping_ranked(&group, Some(&outcomes))
+            } else {
+                smart::ping_ranked(&group, None)
+            };
+            let switch_batches = smart::switch_batches(&ranked_group, profile_id);
+            let mut attempts = 0usize;
+            let mut last_error = String::new();
+            let mut usage_finalized = false;
+            for (index, batch) in switch_batches.iter().enumerate() {
+                if attempts >= smart::MAX_ATTEMPTS {
+                    break;
+                }
+                if owner_cancelled(state, generation) {
+                    return RecoveryOutcome::Cancelled;
                 }
                 log_stage(format!(
-                    "recovery: switching to candidate {} (ping {ms} ms)",
-                    attempt + 1
+                    "recovery switch: re-pinging next-rank batch {}/{} ({} config(s))",
+                    index + 1,
+                    switch_batches.len(),
+                    batch.len()
                 ));
-                match connect_owner(state, generation, id).await {
-                    Ok(_) => match smart_health_probe(state, generation, attempt + 1).await {
-                        Ok(true) => {
-                            let mut data = state.data.lock().expect("state lock");
-                            data.selected.set(selected.family, Some(id.clone()));
-                            let _ = state.persist(&data);
-                            log_stage("recovery: switched config and connected".to_string());
-                            return Ok(());
+                let outcomes =
+                    ping_and_persist(state, batch, smart::budget_for(batch.len()), attempts == 0)
+                        .await;
+                if owner_cancelled(state, generation) {
+                    return RecoveryOutcome::Cancelled;
+                }
+                // Responders in next-rank order (batch order),
+                // not re-sorted: Switch means the next rank.
+                let responders: Vec<(u32, String)> = batch
+                    .iter()
+                    .filter_map(|p| {
+                        outcomes
+                            .get(&p.id)
+                            .and_then(|o| o.delay_ms())
+                            .map(|ms| (ms, p.id.clone()))
+                    })
+                    .collect();
+                if responders.is_empty() {
+                    log_stage(format!(
+                        "recovery switch: batch {} silent; moving to next 20",
+                        index + 1
+                    ));
+                    continue;
+                }
+                for (ms, id) in responders {
+                    if attempts >= smart::MAX_ATTEMPTS {
+                        break;
+                    }
+                    if owner_cancelled(state, generation) {
+                        return RecoveryOutcome::Cancelled;
+                    }
+                    if !usage_finalized {
+                        {
+                            let mut conn = state.conn.lock().expect("conn lock");
+                            if conn.generation == generation {
+                                conn.last_switch_at = Some(Instant::now());
+                            }
                         }
-                        Ok(false) => {
-                            let final_counters = fetch_final_counters(state).await;
-                            finalize_usage(state, final_counters);
-                            force_stop_helper(
-                                state,
-                                "recovery candidate health failure",
-                                Some(generation),
-                            )
-                            .await;
-                            last_error =
-                                "recovery candidate failed download health check".to_string();
+                        // Close the dead session's usage with a
+                        // final sample before the first dial
+                        // replaces its core.
+                        let final_counters = fetch_final_counters(state).await;
+                        finalize_usage(state, final_counters);
+                        usage_finalized = true;
+                    }
+                    attempts += 1;
+                    log_stage(format!(
+                        "recovery: switching to next-rank candidate {attempts} (ping {ms} ms)"
+                    ));
+                    match connect_owner_direct(state, generation, &id, false).await {
+                        Ok(_) => match smart_health_probe(state, generation, attempts).await {
+                            Ok(true) => {
+                                let mut data = state.data.lock().expect("state lock");
+                                data.selected.set(selected.family, Some(id.clone()));
+                                let _ = state.persist(&data);
+                                log_stage("recovery: switched config and connected".to_string());
+                                return RecoveryOutcome::Connected;
+                            }
+                            Ok(false) => {
+                                let final_counters = fetch_final_counters(state).await;
+                                finalize_usage(state, final_counters);
+                                force_stop_helper(
+                                    state,
+                                    "recovery candidate health failure",
+                                    Some(generation),
+                                )
+                                .await;
+                                last_error =
+                                    "recovery candidate failed download health check".to_string();
+                            }
+                            Err(e) if e == "cancelled" => return RecoveryOutcome::Cancelled,
+                            Err(e) => {
+                                return RecoveryOutcome::ConfigDead {
+                                    error: e,
+                                    auto_retry: true,
+                                    tunnel_up: false,
+                                }
+                            }
+                        },
+                        Err(e) if e == "cancelled" => return RecoveryOutcome::Cancelled,
+                        Err(e) => {
+                            log_stage(format!("recovery: candidate failed: {e}"));
+                            last_error = e;
                         }
-                        Err(e) => return Err(e),
-                    },
-                    Err(e) if e == "cancelled" => return Err(e),
-                    Err(e) => {
-                        log_stage(format!("recovery: candidate failed: {e}"));
-                        last_error = e;
                     }
                 }
             }
-            Err(format!(
-                "connection failed: no-download window, switch candidates failed ({last_error})"
-            ))
+            if attempts == 0 {
+                // No batch answered; tunnel still up on the
+                // current config behind the red verdict.
+                return RecoveryOutcome::ConfigDead {
+                    error:
+                        "connection failed: config not answering; ping test found no working config"
+                            .to_string(),
+                    auto_retry: true,
+                    tunnel_up: true,
+                };
+            }
+            RecoveryOutcome::ConfigDead {
+                error: format!(
+                    "connection failed: config not answering; switch candidates failed ({last_error})"
+                ),
+                auto_retry: true,
+                tunnel_up: false,
+            }
         }
         RecoveryAction::RescanAndReconnect => {
             log_stage(match trigger {
                 RecoveryTrigger::NoDownload => format!(
-                    "recovery: no-download window ({:?}) — re-scan and reconnect",
+                    "recovery: both-cards idle window ({:?}) — orange Scanning rescan",
                     profile.family
                 ),
                 RecoveryTrigger::NetworkChange => format!(
-                    "network change: {:?} re-scan from scratch (24h rule ignored) and reconnect",
+                    "network change: {:?} rescan from scratch (24h rule ignored)",
                     profile.family
                 ),
             });
             // Close the dead session's usage first, then tear
-            // it down: scanner probes must egress direct.
+            // it down: scanner probes must egress direct. The
+            // shared scan flow owns the exact state order
+            // (Scanning Endpoint[s] -> [Scanning SNI] ->
+            // Connecting -> Connected on validation) and lands
+            // red Failed only when nothing validates — it
+            // never redials the dead original endpoint.
             let final_counters = fetch_final_counters(state).await;
             finalize_usage(state, final_counters);
             force_stop_helper(state, "recovery rescan teardown", Some(generation)).await;
             if owner_cancelled(state, generation) {
-                return Err("cancelled".to_string());
+                return RecoveryOutcome::Cancelled;
             }
-            state.scan_cancel.store(false, Ordering::SeqCst);
-            let cancel = state.scan_cancel.clone();
-            let cores = core_paths();
-            let scan_profile = profile.clone();
-            let is_masque = profile.family == Family::Masque;
-            let hits = tauri::async_runtime::spawn_blocking(move || {
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0xC6);
-                let mut rng = scanner::Rng::new(seed);
-                let candidates = if is_masque {
-                    let current = ScanCandidate {
-                        ip: scan_profile.server.clone(),
-                        port: scan_profile.port,
-                    };
-                    scanner::masque(Some(&current), &mut rng, "")
-                } else {
-                    scanner::warp(scanner::MAX_CANDIDATES, &mut rng, "")
-                };
-                let timeout_ms = if is_masque {
-                    scanner::adaptive::masque_timeout_ms(1, false)
-                } else {
-                    scanner::adaptive::wireguard_timeout_ms(1, false)
-                };
-                let budget = Duration::from_millis(scanner::adaptive::MANUAL_BUDGET_MS);
-                if is_masque {
-                    scanner::scan_wave(
-                        &scanner::UsqueProbe,
-                        &scan_profile,
-                        &candidates,
-                        None,
-                        timeout_ms,
-                        budget,
-                        &cancel,
-                    )
-                } else {
-                    let probe = scanner::SingBoxProbe { cores };
-                    scanner::scan_wave(
-                        &probe,
-                        &scan_profile,
-                        &candidates,
-                        None,
-                        timeout_ms,
-                        budget,
-                        &cancel,
-                    )
-                }
-            })
-            .await
-            .map_err(|e| format!("recovery scan task failed: {e}"))?;
-            if owner_cancelled(state, generation) {
-                return Err("cancelled".to_string());
+            match scan_and_connect(state, generation, profile_id, true).await {
+                Ok(_) => RecoveryOutcome::Connected,
+                Err(e) if e == "cancelled" => RecoveryOutcome::Cancelled,
+                // Scan found nothing that validates: red
+                // Failed, manual Retry scans again (Android
+                // scanFailed has no auto-retry loop).
+                Err(e) => RecoveryOutcome::ConfigDead {
+                    error: e,
+                    auto_retry: false,
+                    tunnel_up: false,
+                },
             }
-            let winner = hits
-                .iter()
-                .find(|h| h.outcome.delay_ms().is_some())
-                .map(|h| h.candidate.clone());
-            // MASQUE: also try SNI candidates on the winner /
-            // current endpoint when the endpoint scan found
-            // nothing (SNI may be the blocked part).
-            let mut sni_winner: Option<String> = None;
-            if is_masque && (winner.is_none() || trigger == RecoveryTrigger::NetworkChange) {
-                // No-download recovery only falls back to SNI when
-                // no endpoint answered; a network/operator change
-                // re-scans BOTH from scratch (Android auto-scan),
-                // SNI probed on the winning endpoint.
-                let current_sni = profile.params.get("sni").cloned();
-                let candidate = winner.clone().unwrap_or(ScanCandidate {
-                    ip: profile.server.clone(),
-                    port: profile.port,
-                });
-                let scan_profile = profile.clone();
-                let snis = scanner::sni_candidates(current_sni.as_deref());
-                sni_winner = tauri::async_runtime::spawn_blocking(move || {
-                    snis.into_iter().find(|sni| {
-                        scanner::UsqueProbe
-                            .probe(&scan_profile, &candidate, Some(sni), 4_000)
-                            .delay_ms()
-                            .is_some()
-                    })
-                })
-                .await
-                .unwrap_or_default();
-                if let Some(sni) = &sni_winner {
-                    log_stage(format!("recovery: MASQUE SNI rescan winner {sni}"));
-                }
+        }
+        RecoveryAction::KeepConnected | RecoveryAction::Fail => RecoveryOutcome::ConfigDead {
+            error: "connection failed: config not answering".to_string(),
+            auto_retry: true,
+            tunnel_up: true,
+        },
+    }
+}
+
+/// Claim + spawn a health-verdict retry (countdown expiry
+/// from the status poll, or the manual Retry button which
+/// skips the countdown). Returns true when a retry claimed
+/// the session. Manual WG/MASQUE Retry scans on demand
+/// (scanner profile) or reconnects (generic), Android
+/// `onHealthRetry`; the auto expiry only re-evaluates.
+async fn start_health_retry(app: tauri::AppHandle, manual: bool) -> bool {
+    #[derive(Clone, Copy)]
+    enum Act {
+        V2rayRecheck,
+        WgReevaluate,
+        WgScanNow,
+        Reconnect,
+    }
+    let state = app.state::<AppState>();
+    let claim = {
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.owner_active || conn.fail_reason.is_none() {
+            return false;
+        }
+        if !manual {
+            match conn.retry_at {
+                Some(at) if at <= Instant::now() => {}
+                _ => return false,
             }
-            if winner.is_some() || sni_winner.is_some() {
-                if let Some(candidate) = &winner {
-                    log_stage(format!(
-                        "recovery: rescan winner {}:{}; applying and reconnecting",
-                        candidate.ip, candidate.port
-                    ));
-                }
-                let mut data = state.data.lock().expect("state lock");
-                if let Some(index) = data.profiles.iter().position(|p| p.id == profile_id) {
-                    let mut updated = match &winner {
-                        Some(candidate) => {
-                            scanner::apply_winner(&data.profiles[index], candidate, None)
-                        }
-                        None => data.profiles[index].clone(),
-                    };
-                    if let Some(sni) = &sni_winner {
-                        updated.params.insert("sni".to_string(), sni.clone());
-                    }
-                    updated.last_scan_at_ms = Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0),
-                    );
-                    data.profiles[index] = updated;
-                    let _ = state.persist(&data);
-                }
-            } else {
-                log_stage(
-                    "recovery: rescan found no responder; reconnecting original endpoint once"
-                        .to_string(),
+        }
+        let (Some(profile_id), Some(kind)) = (conn.profile_id.clone(), conn.retry_kind) else {
+            return false;
+        };
+        let (family, scanner_profile, smart_on) = {
+            let data = state.data.lock().expect("state lock");
+            let profile = data.profiles.iter().find(|p| p.id == profile_id);
+            (
+                profile.map(|p| p.family),
+                profile.is_some_and(scanner::is_scanner_profile),
+                data.settings.smart_connect,
+            )
+        };
+        conn.generation += 1;
+        let generation = conn.generation;
+        conn.owner_active = true;
+        conn.cancel_requested = false;
+        conn.connecting_since = Some(Instant::now());
+        // Effective action: manual WG Retry scans/reconnects
+        // now; everything else follows its retry kind.
+        let act = match (kind, manual) {
+            (RetryKind::V2rayRecheck, _) => Act::V2rayRecheck,
+            (RetryKind::WgReevaluate, true) if scanner_profile => Act::WgScanNow,
+            (RetryKind::WgReevaluate, true) => Act::Reconnect,
+            (RetryKind::WgReevaluate, false) => Act::WgReevaluate,
+            (RetryKind::Reconnect, _) => Act::Reconnect,
+        };
+        match act {
+            Act::V2rayRecheck => {
+                conn.smart_testing = true;
+                state.smart_cancel.store(false, Ordering::SeqCst);
+                set_conn_state(
+                    &mut conn,
+                    ConnState::Checking,
+                    "checking: retry countdown expired / Retry tapped",
                 );
             }
-            if owner_cancelled(state, generation) {
-                return Err("cancelled".to_string());
+            Act::WgScanNow => {
+                conn.smart_testing = false;
+                record_recovery_scan(&mut conn, &profile_id);
+                set_scanning(
+                    &mut conn,
+                    scan_label(family.unwrap_or(Family::WireGuard), false),
+                    "scanning: manual Retry rescan",
+                );
             }
-            match connect_owner(state, generation, profile_id).await {
-                Ok(_) => {
-                    log_stage("recovery: reconnected after rescan".to_string());
-                    Ok(())
+            Act::Reconnect => {
+                conn.smart_testing = family == Some(Family::V2ray) && smart_on;
+                if conn.smart_testing {
+                    state.smart_cancel.store(false, Ordering::SeqCst);
                 }
-                Err(e) => Err(format!(
-                    "connection failed: no-download window, rescan/reconnect failed ({e})"
-                )),
+                set_conn_state(
+                    &mut conn,
+                    ConnState::Connecting,
+                    "connecting: health retry reconnect",
+                );
+            }
+            Act::WgReevaluate => {
+                conn.smart_testing = false;
+                // State stays Failed/Checking during the brief
+                // re-evaluation; the verdict is re-recorded by
+                // the owner if it still holds.
+                conn.fail_reason = None;
+                conn.retry_at = None;
+                conn.retry_kind = None;
             }
         }
-        RecoveryAction::KeepConnected | RecoveryAction::Fail => {
-            Err("connection failed: no-download window".to_string())
+        (generation, profile_id, act)
+    };
+    let (generation, profile_id, act) = claim;
+    log_stage(format!(
+        "health retry claimed gen {generation} (manual {manual})"
+    ));
+    match act {
+        Act::V2rayRecheck => {
+            tauri::async_runtime::spawn(async move {
+                recovery_owner(
+                    app,
+                    generation,
+                    profile_id,
+                    RecoveryAction::PingAndMaybeSwitch,
+                    RecoveryTrigger::NoDownload,
+                )
+                .await;
+            });
+        }
+        Act::WgScanNow => {
+            tauri::async_runtime::spawn(async move {
+                recovery_owner(
+                    app,
+                    generation,
+                    profile_id,
+                    RecoveryAction::RescanAndReconnect,
+                    RecoveryTrigger::NoDownload,
+                )
+                .await;
+            });
+        }
+        Act::WgReevaluate => {
+            tauri::async_runtime::spawn(async move {
+                wg_reevaluate_owner(app, generation, profile_id).await;
+            });
+        }
+        Act::Reconnect => {
+            tauri::async_runtime::spawn(async move {
+                reconnect_retry_owner(app, generation, profile_id).await;
+            });
         }
     }
+    true
+}
+
+/// WG/MASQUE countdown expiry: traffic movement proves the
+/// tunnel alive (never rescan a working config); no internet
+/// waits yellow; AUTO-SCAN + scanner + budget scans orange;
+/// otherwise the red config verdict re-arms its countdown.
+async fn wg_reevaluate_owner(app: tauri::AppHandle, generation: u64, profile_id: String) {
+    let state = app.state::<AppState>();
+    record_live_sample(&state, generation, None).await;
+    if owner_cancelled(&state, generation) {
+        force_stop_helper(&state, "health retry cancel", Some(generation)).await;
+        finish_owner(
+            &state,
+            generation,
+            ConnState::Disconnected,
+            "health retry cancelled; blue, never red",
+            None,
+        );
+        return;
+    }
+    let (moved, family, scanner_profile, auto_scan, ages) = {
+        let conn = state.conn.lock().expect("conn lock");
+        let data = state.data.lock().expect("state lock");
+        let profile = data.profiles.iter().find(|p| p.id == profile_id);
+        (
+            conn.download_bytes
+                .saturating_add(conn.upload_bytes)
+                .saturating_sub(conn.retry_bytes),
+            profile.map(|p| p.family),
+            profile.is_some_and(scanner::is_scanner_profile),
+            data.settings.auto_scan,
+            recovery_scan_ages(&conn, &profile_id),
+        )
+    };
+    if moved >= 1024 {
+        log_stage(format!(
+            "health retry: traffic moved {moved} B; tunnel alive, Connected"
+        ));
+        {
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation {
+                conn.health = family.map(|f| HealthTracker::for_family(0, f));
+            }
+        }
+        finish_owner(
+            &state,
+            generation,
+            ConnState::Connected,
+            "health retry: traffic moving again",
+            None,
+        );
+        return;
+    }
+    // Health pulse before any rescan/Failed verdict: an
+    // idle-but-healthy tunnel goes back to Connected here,
+    // whatever AUTO-SCAN says. Only a real pulse failure (or
+    // an inconclusive pulse with the verdict already landed)
+    // continues below.
+    if tunnel_pulse().await == PulseOutcome::Alive {
+        log_stage("health retry: pulse OK; tunnel alive, Connected".to_string());
+        {
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation {
+                conn.health = family.map(|f| HealthTracker::for_family(0, f));
+                conn.pulse_generation = generation;
+                conn.last_pulse_at = Some(Instant::now());
+                conn.pulse_failed = false;
+            }
+        }
+        finish_owner(
+            &state,
+            generation,
+            ConnState::Connected,
+            "health retry: pulse proved tunnel alive",
+            None,
+        );
+        return;
+    }
+    if !has_underlying_internet().await {
+        finish_owner(
+            &state,
+            generation,
+            ConnState::Checking,
+            "checking: no internet, waiting for network",
+            None,
+        );
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.generation == generation && conn.state == ConnState::Checking {
+            set_fail_verdict(
+                &mut conn,
+                FailReason::NoInternet,
+                Some(RETRY_COUNTDOWN_SECS),
+                RetryKind::WgReevaluate,
+                true,
+            );
+        }
+        return;
+    }
+    if auto_scan && scanner_profile && recovery_scan_allowed(&ages) {
+        {
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation != generation {
+                return;
+            }
+            record_recovery_scan(&mut conn, &profile_id);
+            set_scanning(
+                &mut conn,
+                scan_label(family.unwrap_or(Family::WireGuard), false),
+                "scanning: retry rescan",
+            );
+        }
+        recovery_owner(
+            app,
+            generation,
+            profile_id,
+            RecoveryAction::RescanAndReconnect,
+            RecoveryTrigger::NoDownload,
+        )
+        .await;
+        return;
+    }
+    let retry_in = if auto_scan && scanner_profile {
+        recovery_scan_retry_in_secs(&ages).max(1)
+    } else {
+        RETRY_COUNTDOWN_SECS
+    };
+    finish_owner(
+        &state,
+        generation,
+        ConnState::Failed,
+        "connection failed: config not answering",
+        Some("connection failed: config not answering".to_string()),
+    );
+    let mut conn = state.conn.lock().expect("conn lock");
+    if conn.generation == generation && conn.state == ConnState::Failed {
+        set_fail_verdict(
+            &mut conn,
+            FailReason::ConfigDead,
+            Some(retry_in),
+            RetryKind::WgReevaluate,
+            true,
+        );
+    }
+}
+
+/// Tunnel-down health retry: dial again through the normal
+/// connect paths (Smart / AUTO-SCAN gating inside).
+async fn reconnect_retry_owner(app: tauri::AppHandle, generation: u64, profile_id: String) {
+    let state = app.state::<AppState>();
+    let (family, smart_on) = {
+        let data = state.data.lock().expect("state lock");
+        (
+            data.profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .map(|p| p.family),
+            data.settings.smart_connect,
+        )
+    };
+    if !has_underlying_internet().await {
+        // Never dial/switch while the network is gone. The
+        // tunnel is down here, so no live session clock/cards.
+        {
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation {
+                conn.started_at = None;
+            }
+        }
+        finish_owner(
+            &state,
+            generation,
+            ConnState::Checking,
+            "checking: no internet, waiting for network",
+            None,
+        );
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.generation == generation && conn.state == ConnState::Checking {
+            set_fail_verdict(
+                &mut conn,
+                FailReason::NoInternet,
+                Some(RETRY_COUNTDOWN_SECS),
+                RetryKind::Reconnect,
+                false,
+            );
+        }
+        return;
+    }
+    let result = if family == Some(Family::V2ray) && smart_on {
+        smart_owner(&state, generation, &profile_id).await
+    } else {
+        connect_owner(&state, generation, &profile_id).await
+    };
+    match result {
+        Ok(_) => finish_owner(
+            &state,
+            generation,
+            ConnState::Connected,
+            "health retry reconnected",
+            None,
+        ),
+        Err(e) if e == "cancelled" => finish_owner(
+            &state,
+            generation,
+            ConnState::Disconnected,
+            "health retry cancelled; blue, never red",
+            None,
+        ),
+        Err(e) => {
+            finish_owner(
+                &state,
+                generation,
+                ConnState::Failed,
+                "connection failed: config not answering",
+                Some(e),
+            );
+            let mut conn = state.conn.lock().expect("conn lock");
+            if conn.generation == generation && conn.state == ConnState::Failed {
+                set_fail_verdict(
+                    &mut conn,
+                    FailReason::ConfigDead,
+                    Some(RETRY_COUNTDOWN_SECS),
+                    RetryKind::Reconnect,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+/// Manual Retry button (Android `onHealthRetry`): act now,
+/// skip the countdown. No-op without a health verdict.
+#[tauri::command]
+async fn retry_connection(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnStatus, String> {
+    start_health_retry(app, true).await;
+    let conn = state.conn.lock().expect("conn lock");
+    Ok(ConnStatus::from(&*conn))
 }
 
 /// Polled by the UI while Connected: traffic counters + the
@@ -2887,13 +4338,79 @@ async fn connection_status(
         return Ok(ConnStatus::from(&*conn));
     }
 
+    // Health-verdict countdown expiry: claim the retry
+    // re-check (Android watchdog tick). Manual Retry uses the
+    // same path via `retry_connection`.
+    if matches!(conn_state, ConnState::Checking | ConnState::Failed)
+        && !owner_active
+        && start_health_retry(app.clone(), false).await
+    {
+        let conn = state.conn.lock().expect("conn lock");
+        return Ok(ConnStatus::from(&*conn));
+    }
+    if conn_state == ConnState::Checking
+        || (conn_state == ConnState::Failed
+            && state.conn.lock().map(|c| c.fail_tunnel_up).unwrap_or(false))
+    {
+        // Tunnel still up behind Checking / a red health
+        // verdict: keep cards/usage live. Real download
+        // movement clears the verdict back to Connected
+        // (never switch/rescan a working config).
+        record_live_sample(&state, generation, None).await;
+        let mut conn = state.conn.lock().expect("conn lock");
+        if conn.generation == generation
+            && !conn.owner_active
+            && conn.fail_reason.is_some()
+            && conn
+                .download_bytes
+                .saturating_add(conn.upload_bytes)
+                .saturating_sub(conn.retry_bytes)
+                >= 10 * 1024
+        {
+            let family = {
+                let data = state.data.lock().expect("state lock");
+                conn.profile_id
+                    .as_ref()
+                    .and_then(|id| data.profiles.iter().find(|p| &p.id == id).map(|p| p.family))
+            };
+            conn.health = family.map(|f| HealthTracker::for_family(0, f));
+            conn.last_error = None;
+            set_conn_state(
+                &mut conn,
+                ConnState::Connected,
+                "health verdict cleared: traffic moving again",
+            );
+        }
+        return Ok(ConnStatus::from(&*conn));
+    }
     if conn_state != ConnState::Connected {
         let conn = state.conn.lock().expect("conn lock");
         return Ok(ConnStatus::from(&*conn));
     }
-    if proxy_mode {
-        // Proxy mode: counters from the core stats API; the
-        // download-health rule stays TUN-only.
+    // Health-rule exemptions (Android): proxy mode (except
+    // MASQUE, which is always a tunnel) and per-process Only
+    // mode have no own-traffic download to judge by.
+    let (live_family, per_process_only, custom_routing) = {
+        let conn = state.conn.lock().expect("conn lock");
+        let data = state.data.lock().expect("state lock");
+        let family = conn
+            .profile_id
+            .as_ref()
+            .and_then(|id| data.profiles.iter().find(|p| &p.id == id).map(|p| p.family));
+        (
+            family,
+            data.settings.per_process_mode == cyber6_core::models::PerProcessMode::Only,
+            !data.settings.routing_rules.is_empty(),
+        )
+    };
+    // Custom routing can divert/block the pulse endpoints
+    // inside sing-box, so a WG pulse there would not prove
+    // tunnel health (Android validation exemption). MASQUE
+    // has no routing layer; its pulse stays valid.
+    if per_process_only
+        || (proxy_mode && live_family != Some(Family::Masque))
+        || (custom_routing && live_family == Some(Family::WireGuard))
+    {
         record_live_sample(&state, generation, None).await;
         let conn = state.conn.lock().expect("conn lock");
         return Ok(ConnStatus::from(&*conn));
@@ -2952,7 +4469,11 @@ async fn connection_status(
                 conn.status_errors = 0;
                 let elapsed = conn.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 match conn.health.as_mut() {
-                    Some(health) => health.sample(elapsed, counters.download_bytes),
+                    // V2Ray judges download only; WG/MASQUE
+                    // judge both cards (tracker mode by family).
+                    Some(health) => {
+                        health.sample_both(elapsed, counters.download_bytes, counters.upload_bytes)
+                    }
                     None => true,
                 }
             };
@@ -2962,98 +4483,179 @@ async fn connection_status(
                 Some((counters.download_bytes, counters.upload_bytes)),
             )
             .await;
-            if !healthy {
-                // Idle-but-alive guard (v0.2.9): a frozen counter
-                // alone no longer red-fails. Probe inside the
-                // tunnel first; success resets the frozen clock.
-                let (elapsed, frozen) = {
-                    let conn = state.conn.lock().expect("conn lock");
-                    let elapsed = conn.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                    let frozen = conn
-                        .health
-                        .as_ref()
-                        .map(|h| h.frozen_secs(elapsed))
-                        .unwrap_or(0);
-                    (elapsed, frozen)
-                };
-                log_stage(format!(
-                    "health: download frozen {frozen}s at session {elapsed}s \
-                     (down {} B, up {} B); probing tunnel before failing",
-                    counters.download_bytes, counters.upload_bytes
-                ));
-                if health_probe(&state).await {
+            // WG/MASQUE health pulse: idle silence is never a
+            // verdict. Periodic pulses while idle keep a
+            // healthy config Connected indefinitely; when the
+            // idle window expires the pulse runs first and
+            // only its confirmed failure reaches the
+            // rescan/Failed verdict below.
+            if matches!(live_family, Some(Family::WireGuard | Family::Masque)) {
+                let tun_bytes = counters
+                    .download_bytes
+                    .saturating_add(counters.upload_bytes);
+                let (pulse_failed, secs_since_pulse, moved_since_pulse) = {
                     let mut conn = state.conn.lock().expect("conn lock");
-                    if conn.generation == generation && conn.state == ConnState::Connected {
-                        let elapsed = conn.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        if let Some(health) = conn.health.as_mut() {
-                            health.note_probe_success(elapsed);
-                        }
-                        log_stage("health: probe proved tunnel alive; idle session kept Connected");
+                    if conn.generation == generation && healthy {
+                        // Traffic/health is fine: a stale pulse
+                        // failure must not verdict a live tunnel.
+                        conn.pulse_failed = false;
                     }
+                    let same_gen = conn.pulse_generation == generation;
+                    let secs = if same_gen {
+                        conn.last_pulse_at.map(|t| t.elapsed().as_secs())
+                    } else {
+                        conn.started_at.map(|t| t.elapsed().as_secs())
+                    };
+                    let moved = if same_gen && conn.last_pulse_at.is_some() {
+                        tun_bytes.saturating_sub(conn.pulse_bytes)
+                    } else {
+                        conn.download_bytes.saturating_add(conn.upload_bytes)
+                    };
+                    (same_gen && conn.pulse_failed, secs, moved)
+                };
+                if healthy {
+                    if pulse_due(secs_since_pulse, moved_since_pulse, false) {
+                        spawn_health_pulse(app.clone(), generation, tun_bytes);
+                    } else if secs_since_pulse
+                        .is_some_and(|secs| secs >= cyber6_core::health::PULSE_INTERVAL_SECS)
+                    {
+                        // Real traffic moved: re-baseline so the
+                        // next idle stretch pulses on schedule.
+                        let mut conn = state.conn.lock().expect("conn lock");
+                        if conn.generation == generation && !conn.pulse_in_flight {
+                            conn.pulse_generation = generation;
+                            conn.last_pulse_at = Some(Instant::now());
+                            conn.pulse_bytes = tun_bytes;
+                        }
+                    }
+                } else if !pulse_failed {
+                    if pulse_due(secs_since_pulse, moved_since_pulse, true) {
+                        spawn_health_pulse(app.clone(), generation, tun_bytes);
+                    }
+                    // Stay Connected while the pulse decides.
+                    let conn = state.conn.lock().expect("conn lock");
                     return Ok(ConnStatus::from(&*conn));
+                } else {
+                    // Confirmed pulse failure: consume the flag
+                    // and land the verdict below.
+                    let mut conn = state.conn.lock().expect("conn lock");
+                    if conn.generation == generation {
+                        conn.pulse_failed = false;
+                    }
                 }
-                // no-download window + dead probe: auto-recovery
-                // (user rule 2026-12-11), not immediate red.
-                // Claim a recovery generation (Connecting +
-                // owner, so manual cancel/disconnect joins and
-                // lands blue) and run it in the background;
-                // red Failed only if recovery finds nothing
-                // or its budget/cooldown is exhausted.
-                let (family, profile_id) = {
+            }
+            if !healthy {
+                // Android v3.0.9 verdict order, no geo-probe
+                // shortcut and no red flash:
+                // - V2Ray: yellow Checking immediately, ping
+                //   verdict decides (healthy stays Connected
+                //   same config; failed ping -> Failed, Smart
+                //   switch only when SMART on).
+                // - WG/MASQUE: orange Scanning immediately
+                //   (AUTO-SCAN on, scanner profile), rescan
+                //   verdict decides; AUTO-SCAN off / generic
+                //   WG lands Failed on the same config.
+                let (family, profile_id, scanner_profile, settings) = {
                     let conn = state.conn.lock().expect("conn lock");
                     let data = state.data.lock().expect("state lock");
-                    let family = conn.profile_id.as_ref().and_then(|id| {
-                        data.profiles.iter().find(|p| &p.id == id).map(|p| p.family)
-                    });
-                    (family, conn.profile_id.clone())
+                    let profile = conn
+                        .profile_id
+                        .as_ref()
+                        .and_then(|id| data.profiles.iter().find(|p| &p.id == id));
+                    (
+                        profile.map(|p| p.family),
+                        conn.profile_id.clone(),
+                        profile.is_some_and(scanner::is_scanner_profile),
+                        data.settings.clone(),
+                    )
                 };
-                let action = {
-                    let conn = state.conn.lock().expect("conn lock");
-                    let settings = state.data.lock().expect("state lock").settings.clone();
-                    match family {
-                        Some(family) => recovery_action(
-                            family,
-                            false,
-                            // SMART on = switch; AUTO-SCAN on =
-                            // rescan. Off = stay on same config.
-                            match family {
-                                Family::V2ray => settings.smart_connect,
-                                Family::WireGuard | Family::Masque => settings.auto_scan,
-                            },
-                            conn.recoveries_done,
-                            conn.last_recovery_at.map(|t| t.elapsed().as_secs()),
-                        ),
-                        None => RecoveryAction::Fail,
+                let ages = profile_id
+                    .as_deref()
+                    .map(|id| {
+                        let conn = state.conn.lock().expect("conn lock");
+                        recovery_scan_ages(&conn, id)
+                    })
+                    .unwrap_or_default();
+                let (action, fail_retry_in) = match family {
+                    Some(Family::V2ray) => {
+                        (RecoveryAction::PingAndMaybeSwitch, RETRY_COUNTDOWN_SECS)
                     }
+                    Some(family @ (Family::WireGuard | Family::Masque))
+                        if settings.auto_scan && scanner_profile =>
+                    {
+                        let count_in_window =
+                            ages.iter().filter(|age| **age < 30 * 60).count() as u32;
+                        (
+                            recovery_action(
+                                family,
+                                false,
+                                true,
+                                count_in_window,
+                                ages.iter().min().copied(),
+                            ),
+                            recovery_scan_retry_in_secs(&ages).max(1),
+                        )
+                    }
+                    // AUTO-SCAN off / generic WG: honest red
+                    // verdict on the same config + countdown.
+                    _ => (RecoveryAction::Fail, RETRY_COUNTDOWN_SECS),
                 };
                 if action == RecoveryAction::Fail || profile_id.is_none() {
                     log_stage(
-                        "connection failed: no-download window; staying on same config (SMART/AUTO-SCAN off or recovery budget/cooldown exhausted)"
+                        "connection failed: config not answering; staying on same config (AUTO-SCAN off, generic WireGuard, or rescan budget/cooldown)"
                             .to_string(),
                     );
-                    let fail_gen = {
-                        let mut conn = state.conn.lock().expect("conn lock");
-                        if conn.generation != generation || conn.state != ConnState::Connected {
-                            return Ok(ConnStatus::from(&*conn));
-                        }
-                        conn.generation += 1;
-                        conn.health = None;
-                        conn.last_error = Some(
-                            "connection failed: no-download window, recovery exhausted".to_string(),
-                        );
-                        set_conn_state(
-                            &mut conn,
-                            ConnState::Failed,
-                            "health rule failed; connectable",
-                        );
-                        conn.generation
-                    };
-                    finalize_usage(&state, None);
-                    let stopped = force_stop_helper(&state, "health failure", Some(fail_gen)).await;
                     let mut conn = state.conn.lock().expect("conn lock");
-                    if !stopped && conn.generation == fail_gen {
-                        conn.synced_with_helper = false;
+                    if conn.generation != generation || conn.state != ConnState::Connected {
+                        return Ok(ConnStatus::from(&*conn));
                     }
+                    conn.generation += 1;
+                    conn.health = None;
+                    conn.last_error = Some(
+                        "connection failed: config not answering; no rescan available".to_string(),
+                    );
+                    set_conn_state(
+                        &mut conn,
+                        ConnState::Failed,
+                        "health rule failed; tunnel stays up",
+                    );
+                    // Android keeps the tunnel up behind the
+                    // red verdict; Retry scans/reconnects on
+                    // demand, countdown re-evaluates.
+                    set_fail_verdict(
+                        &mut conn,
+                        FailReason::ConfigDead,
+                        Some(fail_retry_in),
+                        RetryKind::WgReevaluate,
+                        true,
+                    );
+                    return Ok(ConnStatus::from(&*conn));
+                }
+                // No underlying internet: yellow Checking +
+                // named reason + countdown, never switch/scan
+                // (Android) — checked before any orange/red.
+                if !has_underlying_internet().await {
+                    let mut conn = state.conn.lock().expect("conn lock");
+                    if conn.generation != generation || conn.state != ConnState::Connected {
+                        return Ok(ConnStatus::from(&*conn));
+                    }
+                    conn.generation += 1;
+                    set_conn_state(
+                        &mut conn,
+                        ConnState::Checking,
+                        "checking: no internet, waiting for network",
+                    );
+                    set_fail_verdict(
+                        &mut conn,
+                        FailReason::NoInternet,
+                        Some(RETRY_COUNTDOWN_SECS),
+                        if family == Some(Family::V2ray) {
+                            RetryKind::V2rayRecheck
+                        } else {
+                            RetryKind::WgReevaluate
+                        },
+                        true,
+                    );
                     return Ok(ConnStatus::from(&*conn));
                 }
                 let profile_id = profile_id.expect("checked above");
@@ -3063,17 +4665,29 @@ async fn connection_status(
                         return Ok(ConnStatus::from(&*conn));
                     }
                     conn.generation += 1;
-                    conn.recoveries_done += 1;
-                    conn.last_recovery_at = Some(Instant::now());
+                    if action == RecoveryAction::RescanAndReconnect {
+                        record_recovery_scan(&mut conn, &profile_id);
+                    }
                     conn.owner_active = true;
                     conn.smart_testing = action == RecoveryAction::PingAndMaybeSwitch;
                     conn.cancel_requested = false;
                     conn.connecting_since = Some(Instant::now());
-                    set_conn_state(
-                        &mut conn,
-                        ConnState::Connecting,
-                        "auto-recovery: no-download window",
-                    );
+                    // Yellow Checking (V2Ray ping verdict) or
+                    // orange Scanning (WG/MASQUE rescan) from
+                    // the first poll — never Connecting, never
+                    // a red flash before the verdict.
+                    match action {
+                        RecoveryAction::PingAndMaybeSwitch => set_conn_state(
+                            &mut conn,
+                            ConnState::Checking,
+                            "checking: no real download 15s, ping verdict pending",
+                        ),
+                        _ => set_scanning(
+                            &mut conn,
+                            scan_label(family.unwrap_or(Family::WireGuard), false),
+                            "scanning: both cards idle, rescan verdict pending",
+                        ),
+                    }
                     conn.generation
                 };
                 log_stage(format!(
@@ -3169,6 +4783,12 @@ struct NetworkInfo {
     country: Option<String>,
     country_code: Option<String>,
     ip: Option<String>,
+    /// IP cleanliness score 0..=100 for `ip` (direct when
+    /// disconnected, exit when connected; Android "IP Point:
+    /// N"). `None` while the check is still running (UI
+    /// shows `…`) or after it failed (UI shows `—`); never a
+    /// fabricated score.
+    ip_point: Option<i64>,
     operator: Option<String>,
     /// Physical network mode: "Wi-Fi" / "Ethernet" / "Mobile" /
     /// "Offline", or null when it cannot be determined honestly
@@ -3202,6 +4822,12 @@ struct NetworkInfoCacheEntry {
     /// `None` = every endpoint failed (honest nulls, short TTL).
     geo: Option<cyber6_core::geo::GeoInfo>,
     fetched_at: Instant,
+    /// IP Point for `ip_point_ip` (the geo IP it was scored
+    /// for); a different IP invalidates it.
+    ip_point: Option<i64>,
+    ip_point_ip: Option<String>,
+    ip_point_in_flight: bool,
+    ip_point_failed_at: Option<Instant>,
 }
 
 struct NetworkInfoCache {
@@ -3583,19 +5209,20 @@ fn spawn_network_watcher(app: tauri::AppHandle) {
                 continue;
             };
             // Confirmed, debounced change.
-            let (family, profile_id, settings, cooldown_ok) = {
+            let (family, profile_id, settings, cooldown_ok, scanner_profile) = {
                 let conn = state.conn.lock().expect("conn lock");
                 let data = state.data.lock().expect("state lock");
-                let family = conn
+                let profile = conn
                     .profile_id
                     .as_ref()
-                    .and_then(|id| data.profiles.iter().find(|p| &p.id == id).map(|p| p.family));
+                    .and_then(|id| data.profiles.iter().find(|p| &p.id == id));
                 (
-                    family,
+                    profile.map(|p| p.family),
                     conn.profile_id.clone(),
                     data.settings.clone(),
                     conn.last_network_change_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(30)),
+                    profile.is_some_and(scanner::is_scanner_profile),
                 )
             };
             let action = match family {
@@ -3626,6 +5253,13 @@ fn spawn_network_watcher(app: tauri::AppHandle) {
                     }
                 }
                 NetworkChangeAction::RescanAndReconnect | NetworkChangeAction::SmartRecheck => {
+                    if action == NetworkChangeAction::RescanAndReconnect && !scanner_profile {
+                        log_stage(
+                            "network change: generic WireGuard has no scan ranges; staying"
+                                .to_string(),
+                        );
+                        continue;
+                    }
                     if !cooldown_ok {
                         log_stage(
                             "network change: recovery cooldown active; not rescanning again yet"
@@ -3642,6 +5276,81 @@ fn spawn_network_watcher(app: tauri::AppHandle) {
                         }
                         _ => RecoveryAction::PingAndMaybeSwitch,
                     };
+                    if recovery_action == RecoveryAction::RescanAndReconnect {
+                        // Android v3.0.7: a network/operator
+                        // change gets a 10 s grace — traffic
+                        // moving meaningfully (>= 1 KB) on the
+                        // new network proves the tunnel alive
+                        // and it is never rescanned. Only a
+                        // silent tunnel enters orange Scanning.
+                        let (gen_at_change, bytes_at_change) = {
+                            let mut conn = state.conn.lock().expect("conn lock");
+                            if conn.state != ConnState::Connected || conn.owner_active {
+                                continue;
+                            }
+                            conn.last_network_change_at = Some(Instant::now());
+                            (
+                                conn.generation,
+                                conn.download_bytes.saturating_add(conn.upload_bytes),
+                            )
+                        };
+                        log_stage(
+                            "network change: WG/MASQUE 10s traffic grace before rescan".to_string(),
+                        );
+                        let app_for_recovery = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            for _ in 0..100 {
+                                tokio_sleep_100ms().await;
+                            }
+                            let generation = {
+                                let state = app_for_recovery.state::<AppState>();
+                                let mut conn = state.conn.lock().expect("conn lock");
+                                if conn.generation != gen_at_change
+                                    || conn.state != ConnState::Connected
+                                    || conn.owner_active
+                                    || conn.profile_id.as_deref() != Some(profile_id.as_str())
+                                {
+                                    return;
+                                }
+                                let moved = conn
+                                    .download_bytes
+                                    .saturating_add(conn.upload_bytes)
+                                    .saturating_sub(bytes_at_change);
+                                if moved >= 1024 {
+                                    log_stage(format!(
+                                        "network change: traffic moved {moved} B on new                                          network; tunnel alive, no rescan"
+                                    ));
+                                    return;
+                                }
+                                conn.generation += 1;
+                                record_recovery_scan(&mut conn, &profile_id);
+                                conn.owner_active = true;
+                                conn.smart_testing = false;
+                                conn.cancel_requested = false;
+                                conn.connecting_since = Some(Instant::now());
+                                set_scanning(
+                                    &mut conn,
+                                    scan_label(family.unwrap_or(Family::WireGuard), false),
+                                    "network/operator change rescan",
+                                );
+                                conn.generation
+                            };
+                            log_stage(format!(
+                                "network change: claimed gen {generation} rescan                                  (24h auto-scan rule ignored)"
+                            ));
+                            recovery_owner(
+                                app_for_recovery,
+                                generation,
+                                profile_id,
+                                RecoveryAction::RescanAndReconnect,
+                                RecoveryTrigger::NetworkChange,
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
+                    // V2Ray Smart re-check: yellow Checking
+                    // immediately, ping verdict decides.
                     let generation = {
                         let mut conn = state.conn.lock().expect("conn lock");
                         if conn.state != ConnState::Connected || conn.owner_active {
@@ -3650,18 +5359,18 @@ fn spawn_network_watcher(app: tauri::AppHandle) {
                         conn.generation += 1;
                         conn.last_network_change_at = Some(Instant::now());
                         conn.owner_active = true;
-                        conn.smart_testing = recovery_action == RecoveryAction::PingAndMaybeSwitch;
+                        conn.smart_testing = true;
                         conn.cancel_requested = false;
                         conn.connecting_since = Some(Instant::now());
                         set_conn_state(
                             &mut conn,
-                            ConnState::Connecting,
-                            "network/operator change recovery",
+                            ConnState::Checking,
+                            "network/operator change: Smart re-check",
                         );
                         conn.generation
                     };
                     log_stage(format!(
-                        "network change: claimed gen {generation} action {recovery_action:?} (24h auto-scan rule ignored)"
+                        "network change: claimed gen {generation} Smart re-check (Checking)"
                     ));
                     let app_for_recovery = app.clone();
                     tauri::async_runtime::spawn(async move {
@@ -3678,6 +5387,129 @@ fn spawn_network_watcher(app: tauri::AppHandle) {
             }
         }
     });
+}
+
+/// Cached IP Point for `ip` under cache `key`, spawning the
+/// background score fetch (proxycheck.io + ipapi.is, <= 3
+/// attempts 2.5 s apart, Android `IpClean` retries) when
+/// needed. Returns `None` while checking / after failure.
+#[allow(clippy::too_many_arguments)]
+fn ensure_ip_point(
+    key: &str,
+    ip: &str,
+    via_socks: bool,
+    socks_port: u16,
+    exit: bool,
+    tunnel_ipv4: Option<String>,
+    tunnel_name: Option<String>,
+    paused: bool,
+) -> Option<i64> {
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return None;
+    }
+    {
+        let mut cache = network_info_cache()
+            .lock()
+            .expect("network info cache lock");
+        let entry = cache.entry.as_mut()?;
+        if entry.key != key {
+            return None;
+        }
+        if entry.ip_point_ip.as_deref() == Some(ip) {
+            if let Some(point) = entry.ip_point {
+                return Some(point);
+            }
+            if entry.ip_point_in_flight {
+                return None;
+            }
+            if let Some(failed_at) = entry.ip_point_failed_at {
+                if failed_at.elapsed() < Duration::from_secs(60) {
+                    return None;
+                }
+            }
+        }
+        if paused {
+            return None;
+        }
+        entry.ip_point = None;
+        entry.ip_point_ip = Some(ip.to_string());
+        entry.ip_point_in_flight = true;
+        entry.ip_point_failed_at = None;
+    }
+    let key = key.to_string();
+    let ip = ip.to_string();
+    std::thread::spawn(move || {
+        let mut transports: Vec<Option<String>> = Vec::new();
+        if exit && !via_socks {
+            if let Some(ipv4) = &tunnel_ipv4 {
+                transports.push(Some(ipv4.clone()));
+            }
+            if let Some(name) = &tunnel_name {
+                if !transports
+                    .iter()
+                    .any(|t| t.as_deref() == Some(name.as_str()))
+                {
+                    transports.push(Some(name.clone()));
+                }
+            }
+        }
+        transports.push(None);
+        let mut found: Option<i64> = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(2_500));
+            }
+            for transport in &transports {
+                let result = cyber6_core::ipclean::query(&ip, |url| {
+                    let req = net::HttpRequest {
+                        method: "GET".to_string(),
+                        url: url.to_string(),
+                        headers: vec![("User-Agent".to_string(), "Cyber6-Windows".to_string())],
+                        body: None,
+                        timeout: Duration::from_secs(8),
+                        proxy: Some(if via_socks {
+                            format!("socks5h://127.0.0.1:{socks_port}")
+                        } else {
+                            String::new()
+                        }),
+                        follow_redirects: true,
+                        ipv4_only: true,
+                        interface: transport.clone(),
+                    };
+                    net::https(&req).ok()
+                });
+                if let Some(result) = result {
+                    found = Some(result.score);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        log_stage(format!(
+            "network info: IP Point {} for {} IP",
+            found
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "unavailable".to_string()),
+            if exit { "exit" } else { "direct" }
+        ));
+        let mut cache = network_info_cache()
+            .lock()
+            .expect("network info cache lock");
+        if let Some(entry) = cache.entry.as_mut() {
+            if entry.key == key && entry.ip_point_ip.as_deref() == Some(ip.as_str()) {
+                entry.ip_point = found;
+                entry.ip_point_in_flight = false;
+                entry.ip_point_failed_at = if found.is_none() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+            }
+        }
+    });
+    None
 }
 
 /// Home info card data: `{ country, countryCode, ip, operator,
@@ -3701,7 +5533,7 @@ async fn network_info(state: State<'_, AppState>) -> Result<NetworkInfo, String>
         )
     };
     let (key, via_socks, exit) = match conn_state {
-        ConnState::Connected | ConnState::Paused => {
+        ConnState::Connected | ConnState::Checking | ConnState::Paused => {
             let engine = profile_id.as_ref().and_then(|id| {
                 let data = state.data.lock().expect("state lock");
                 data.profiles
@@ -3849,14 +5681,53 @@ async fn network_info(state: State<'_, AppState>) -> Result<NetworkInfo, String>
                     cache.direct_operator = Some(op);
                 }
             }
+            let (ip_point, ip_point_ip, ip_point_in_flight, ip_point_failed_at) = match &cache.entry
+            {
+                Some(old)
+                    if old.key == key
+                        && old.ip_point_ip.is_some()
+                        && old.ip_point_ip == fetched.as_ref().and_then(|g| g.ip.clone()) =>
+                {
+                    (
+                        old.ip_point,
+                        old.ip_point_ip.clone(),
+                        old.ip_point_in_flight,
+                        old.ip_point_failed_at,
+                    )
+                }
+                _ => (None, None, false, None),
+            };
             cache.entry = Some(NetworkInfoCacheEntry {
-                key,
+                key: key.clone(),
                 geo: fetched.clone(),
                 fetched_at: Instant::now(),
+                ip_point,
+                ip_point_ip,
+                ip_point_in_flight,
+                ip_point_failed_at,
             });
             fetched
         }
     };
+
+    // IP Point for the displayed IP (direct or exit), scored
+    // in the background with Android's <=3 retries through
+    // the same transport as the geo lookup; this call returns
+    // the cached score or null (UI `…`/`—`) and never blocks
+    // on the score endpoints. Paused serves only an already
+    // computed score (a fresh fetch would measure direct).
+    let ip_point = geo.as_ref().and_then(|g| g.ip.clone()).and_then(|ip| {
+        ensure_ip_point(
+            &key,
+            &ip,
+            via_socks,
+            socks_port,
+            exit,
+            adapters.tunnel_ipv4.clone(),
+            adapters.tunnel_name.clone(),
+            paused,
+        )
+    });
 
     // Operator = physical ISP, always. While connected it comes
     // from the persisted direct answer; if the app opened already
@@ -3899,6 +5770,7 @@ async fn network_info(state: State<'_, AppState>) -> Result<NetworkInfo, String>
             country: Some(geo.country),
             country_code: geo.country_code,
             ip: geo.ip,
+            ip_point,
             operator,
             mode,
         },
@@ -4665,14 +6537,76 @@ async fn smart_health_probe(
     }
 }
 
-/// Smart Connect: ping-test up to 20 candidates from the selected
-/// profile's group within the 15 s budget, dial the lowest-ping
-/// responder (it becomes the selection), fall back through up to
-/// 3 ranked candidates — including when a candidate comes up
-/// but fails the download-health probe; nobody answering dials
-/// the original. The session is claimed BEFORE testing (state
-/// Connecting + smart_testing), so a manual tap joins instead
-/// of racing, and cancel during testing lands blue Disconnected.
+/// Ping-test one Smart phase (initial whole group or one
+/// 20-batch) and persist fresh pings. `pin_direct` pins
+/// direct probe routes while a tunnel is up (recovery), so
+/// probes measure each node, not the live tunnel.
+async fn ping_and_persist(
+    state: &AppState,
+    profiles: &[Profile],
+    budget: Duration,
+    pin_direct: bool,
+) -> HashMap<String, PingOutcome> {
+    let probe_ips = if pin_direct {
+        let to_resolve = profiles.to_vec();
+        let ips = tauri::async_runtime::spawn_blocking(move || resolve_probe_ips(&to_resolve))
+            .await
+            .unwrap_or_default();
+        if !ips.is_empty() {
+            match helper_call_async(Command::PinProbeRoutes { ips: ips.clone() }).await {
+                Ok(resp) if resp.ok => {
+                    log_stage(format!("smart: pinned {} direct probe route(s)", ips.len()))
+                }
+                Ok(resp) => log_stage(format!(
+                    "smart: probe pin failed: {}",
+                    resp.error.unwrap_or_else(|| "unknown".into())
+                )),
+                Err(e) => log_stage(format!("smart: probe pin failed: {e}")),
+            }
+        }
+        ips
+    } else {
+        Vec::new()
+    };
+    let cancel = state.smart_cancel.clone();
+    let cores = core_paths();
+    let ping_profiles = profiles.to_vec();
+    let outcomes = tauri::async_runtime::spawn_blocking(move || {
+        ping::test_batch(&ping_profiles, &cores, ping::TIMEOUT_MS, budget, &cancel)
+    })
+    .await
+    .unwrap_or_default();
+    if !probe_ips.is_empty() {
+        let _ = helper_call_async(Command::UnpinProbeRoutes { ips: probe_ips }).await;
+    }
+    let outcome_map: HashMap<String, PingOutcome> = outcomes.into_iter().collect();
+    {
+        let mut data = state.data.lock().expect("state lock");
+        for (id, outcome) in &outcome_map {
+            if let Some(profile) = data.profiles.iter_mut().find(|p| &p.id == id) {
+                match outcome {
+                    PingOutcome::Delay { ms } => profile.ping_ms = Some(*ms),
+                    PingOutcome::Failed { .. } => profile.ping_ms = None,
+                    PingOutcome::Skipped { .. } => {}
+                }
+            }
+        }
+        let _ = state.persist(&data);
+    }
+    outcome_map
+}
+
+/// Smart Connect: with no stored ping in the group, ping-test
+/// the whole group once; then re-ping ping-ranked batches of
+/// 20 (stored pings skip the initial test), dial the
+/// lowest-ping responder of the first answering batch (it
+/// becomes the selection), fall back through up to 3 ranked
+/// candidates — including when a candidate comes up but fails
+/// the download-health probe; nobody answering in any batch
+/// dials the original. The session is claimed BEFORE testing
+/// (state Connecting + smart_testing), so a manual tap joins
+/// instead of racing, and cancel during testing lands blue
+/// Disconnected.
 #[tauri::command]
 async fn smart_connect(
     state: State<'_, AppState>,
@@ -4728,28 +6662,51 @@ async fn smart_owner(
             .collect();
         (selected, group)
     };
-    let candidates = smart::candidates(&selected, &group);
-    log_stage(format!(
-        "smart: testing {} candidate(s), gen {generation}",
-        candidates.len()
-    ));
-    let cancel = state.smart_cancel.clone();
-    let cores = core_paths();
-    let ping_candidates = candidates.clone();
-    let outcomes = tauri::async_runtime::spawn_blocking(move || {
-        ping::test_batch(
-            &ping_candidates,
-            &cores,
-            ping::TIMEOUT_MS,
-            Duration::from_millis(smart::BUDGET_MS),
-            &cancel,
-        )
-    })
-    .await
-    .map_err(|e| format!("smart ping task failed: {e}"))?;
-    if state.smart_cancel.load(Ordering::SeqCst) || owner_cancelled(state, generation) {
-        log_stage("smart: cancelled during testing; landing Disconnected");
-        return Err("cancelled".to_string());
+    // Phase 1: no stored ping anywhere in the group -> test
+    // the whole group once to establish the ranking.
+    let ranked_group = if smart::needs_initial_full_test(&group) {
+        log_stage(format!(
+            "smart: no stored ping in group; initial full test of {} config(s), gen {generation}",
+            group.len()
+        ));
+        let outcomes = ping_and_persist(state, &group, smart::budget_for(group.len()), false).await;
+        if state.smart_cancel.load(Ordering::SeqCst) || owner_cancelled(state, generation) {
+            log_stage("smart: cancelled during initial test; landing Disconnected");
+            return Err("cancelled".to_string());
+        }
+        smart::ping_ranked(&group, Some(&outcomes))
+    } else {
+        smart::ping_ranked(&group, None)
+    };
+    // Phase 2: re-ping batches of 20 in ping order; first
+    // answering batch decides, silent batch -> next 20.
+    let batches = smart::batches(&ranked_group);
+    let mut session = smart::SmartSession::new(&selected.id);
+    let mut next: Option<String> = None;
+    for (index, batch) in batches.iter().enumerate() {
+        log_stage(format!(
+            "smart: re-pinging batch {}/{} ({} config(s)), gen {generation}",
+            index + 1,
+            batches.len(),
+            batch.len()
+        ));
+        let outcomes = ping_and_persist(state, batch, smart::budget_for(batch.len()), false).await;
+        if state.smart_cancel.load(Ordering::SeqCst) || owner_cancelled(state, generation) {
+            log_stage("smart: cancelled during testing; landing Disconnected");
+            return Err("cancelled".to_string());
+        }
+        if !smart::ranked(batch, &outcomes).is_empty() {
+            next = session.on_outcomes(batch, &outcomes);
+            break;
+        }
+        log_stage(format!(
+            "smart: batch {} silent; moving to next 20",
+            index + 1
+        ));
+    }
+    if next.is_none() {
+        // Nobody answered in any batch: original selection.
+        next = session.on_outcomes(&[], &HashMap::new());
     }
     if !gen_is_current(state, generation) {
         return Err("cancelled".to_string());
@@ -4760,24 +6717,6 @@ async fn smart_owner(
             conn.smart_testing = false;
         }
     }
-    let outcome_map: HashMap<String, PingOutcome> = outcomes.into_iter().collect();
-    // Persist fresh pings for the tested candidates.
-    {
-        let mut data = state.data.lock().expect("state lock");
-        for (id, outcome) in &outcome_map {
-            if let Some(profile) = data.profiles.iter_mut().find(|p| &p.id == id) {
-                match outcome {
-                    PingOutcome::Delay { ms } => profile.ping_ms = Some(*ms),
-                    PingOutcome::Failed { .. } => profile.ping_ms = None,
-                    PingOutcome::Skipped { .. } => {}
-                }
-            }
-        }
-        state.persist(&data)?;
-    }
-
-    let mut session = smart::SmartSession::new(&selected.id);
-    let mut next = session.on_outcomes(&candidates, &outcome_map);
     let mut last_error = "smart connect failed".to_string();
     let mut attempt = 0usize;
     while let Some(id) = next {
@@ -4855,7 +6794,12 @@ async fn smart_owner(
 fn cancel_smart(state: State<'_, AppState>) {
     state.smart_cancel.store(true, Ordering::SeqCst);
     let mut conn = state.conn.lock().expect("conn lock");
-    if conn.state == ConnState::Connecting && conn.owner_active {
+    if conn.owner_active
+        && matches!(
+            conn.state,
+            ConnState::Connecting | ConnState::Checking | ConnState::Scanning
+        )
+    {
         conn.cancel_requested = true;
         log_stage(format!(
             "smart: cancel requested for gen {} (smart_testing {})",
@@ -4887,7 +6831,7 @@ fn scan_refusal(state: &AppState) -> Option<String> {
             "The VPN is connected. Disconnect it first — the scanner runs its own test core and cannot run alongside a live connection."
                 .to_string(),
         ),
-        ConnState::Connecting => {
+        ConnState::Connecting | ConnState::Checking | ConnState::Scanning => {
             Some("The core is busy — try again in a moment.".to_string())
         }
         _ => None,
@@ -5100,6 +7044,22 @@ fn apply_scan_winner(
 #[tauri::command]
 fn cancel_scan(state: State<'_, AppState>) {
     state.scan_cancel.store(true, Ordering::SeqCst);
+    // Tap-cancel while Scanning/Connecting (WireGuard/MASQUE):
+    // flag the owner too, so after the scan wave stops it
+    // lands blue Disconnected instead of dialling the winner.
+    let mut conn = state.conn.lock().expect("conn lock");
+    if conn.owner_active
+        && matches!(
+            conn.state,
+            ConnState::Connecting | ConnState::Checking | ConnState::Scanning
+        )
+    {
+        conn.cancel_requested = true;
+        log_stage(format!(
+            "scan: cancel requested for gen {}",
+            conn.generation
+        ));
+    }
 }
 
 /// 24 h + direct-first auto-scan decision for a profile.
@@ -5214,6 +7174,13 @@ fn now_ms() -> i64 {
 }
 
 fn exec_spec(spec: &cyber6_core::cloudflare::HttpRequestSpec) -> Result<String, String> {
+    exec_spec_proxy(spec, None)
+}
+
+fn exec_spec_proxy(
+    spec: &cyber6_core::cloudflare::HttpRequestSpec,
+    proxy: Option<String>,
+) -> Result<String, String> {
     let timeout = Duration::from_millis(spec.connect_timeout_ms + spec.read_timeout_ms);
     let (status, body) = net::https(&net::HttpRequest {
         method: spec.method.clone(),
@@ -5221,7 +7188,7 @@ fn exec_spec(spec: &cyber6_core::cloudflare::HttpRequestSpec) -> Result<String, 
         headers: spec.headers.clone(),
         body: spec.body.clone(),
         timeout,
-        proxy: None,
+        proxy,
         follow_redirects: false,
         ipv4_only: false,
         interface: None,
@@ -5533,57 +7500,284 @@ fn cleanup_broken(state: State<'_, AppState>) -> Result<usize, String> {
 struct UpdateInfoDto {
     available: bool,
     version: Option<String>,
+    /// Arch-matched installer download URL when an update is
+    /// available (release page only if no such asset exists).
     url: Option<String>,
+    /// Same arch-matched installer URL (frontend-preferred
+    /// field names).
+    download_url: Option<String>,
+    asset_url: Option<String>,
+    current_version: String,
+    /// Installer asset file name, when one was matched.
+    asset_name: Option<String>,
+    release_url: Option<String>,
 }
 
-#[tauri::command]
-async fn check_update() -> Result<UpdateInfoDto, String> {
-    let spec = cyber6_core::update::github_latest_release_request("6ixbidev", "Cyber6-Windows");
-    let body = exec_spec_async(spec).await?;
-    let check = cyber6_core::update::check_for_update(&body, env!("CARGO_PKG_VERSION"))?;
-    // Pick the installer matching this build's architecture
-    // (Setup-x64 / Setup-x86 / Setup-arm64), falling back to the
-    // release page when no asset matches.
-    let arch = if cfg!(target_arch = "x86_64") {
+fn current_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
         "x64"
     } else if cfg!(target_arch = "aarch64") {
         "arm64"
     } else {
         "x86"
+    }
+}
+
+/// SOCKS proxy of the live session, when update traffic can
+/// ride the tunnel (Xray/proxy mode). Direct api.github.com
+/// is filtered or API-rate-limited on many Iranian/shared
+/// exits, which silently killed the on-open check; the
+/// tunnel transport is one of the fallbacks below.
+fn live_socks_proxy(state: &AppState) -> Option<String> {
+    let (conn_state, profile_id, proxy_mode, socks_port) = {
+        let conn = state.conn.lock().expect("conn lock");
+        (
+            conn.state,
+            conn.profile_id.clone(),
+            conn.proxy_mode,
+            conn.socks_port,
+        )
     };
-    let url = cyber6_core::update::pick_asset(&check.release, &[arch], &[".exe"])
-        .map(|a| a.browser_download_url.clone())
-        .unwrap_or_else(|| check.release.html_url.clone());
-    Ok(UpdateInfoDto {
-        available: check.update_available,
-        version: Some(check.latest_version),
-        url: Some(url),
-    })
+    if !matches!(conn_state, ConnState::Connected | ConnState::Checking) {
+        return None;
+    }
+    let engine = profile_id.as_ref().and_then(|id| {
+        let data = state.data.lock().expect("state lock");
+        data.profiles
+            .iter()
+            .find(|p| &p.id == id)
+            .map(|p| p.engine())
+    });
+    if proxy_mode || engine == Some(Engine::Xray) {
+        Some(format!("socks5h://127.0.0.1:{socks_port}"))
+    } else {
+        None
+    }
+}
+
+/// Update check (on app open + manual). Root-cause fixes for
+/// "auto-update check on open doesn't work" / "Download does
+/// nothing":
+/// 1. The only path used to be one direct api.github.com
+///    request whose error the frontend swallowed. The API is
+///    unauthenticated-rate-limited (60/h per IP — shared
+///    CGNAT/VPN exits exhaust it) and often filtered direct.
+///    Now: API direct -> API via live tunnel SOCKS ->
+///    `releases/latest` redirect tag discovery (not
+///    rate-limited) direct -> via tunnel. Every attempt is
+///    LOGged; an error returns only when all paths fail.
+/// 2. The installer pick is arch-strict
+///    (`-Setup-{arch}.exe`); the old substring+`.exe`
+///    fallback could return another arch's installer.
+/// 3. `url` is the matched installer's browser download URL;
+///    `download_update`/`open_url` open it with ShellExecuteW
+///    and report failure instead of silently spawning
+///    rundll32 (see below).
+#[tauri::command]
+async fn check_update(state: State<'_, AppState>) -> Result<UpdateInfoDto, String> {
+    check_update_inner(&state).await
+}
+
+async fn check_update_inner(state: &AppState) -> Result<UpdateInfoDto, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let arch = current_arch();
+    let socks = live_socks_proxy(state);
+    let mut errors: Vec<String> = Vec::new();
+
+    // Path 1+2: GitHub API, direct then via tunnel.
+    let mut proxies: Vec<Option<String>> = vec![None];
+    if let Some(proxy) = &socks {
+        proxies.push(Some(proxy.clone()));
+    }
+    for proxy in &proxies {
+        let spec = cyber6_core::update::github_latest_release_request("6ixbidev", "Cyber6-Windows");
+        let via = if proxy.is_some() { "tunnel" } else { "direct" };
+        let result = tauri::async_runtime::spawn_blocking({
+            let proxy = proxy.clone();
+            move || exec_spec_proxy(&spec, proxy)
+        })
+        .await
+        .map_err(|e| format!("request task failed: {e}"))
+        .and_then(|r| r);
+        match result {
+            Ok(body) => match cyber6_core::update::check_for_update(&body, current) {
+                Ok(check) => {
+                    let asset = cyber6_core::update::pick_installer_asset(&check.release, arch);
+                    log_stage(format!(
+                        "update check via API/{via}: current {current}, latest {}, \
+                         available {}, asset {}",
+                        check.latest_version,
+                        check.update_available,
+                        asset.map(|a| a.name.as_str()).unwrap_or("-")
+                    ));
+                    let download_url = asset
+                        .map(|a| a.browser_download_url.clone())
+                        .unwrap_or_else(|| check.release.html_url.clone());
+                    return Ok(UpdateInfoDto {
+                        available: check.update_available,
+                        version: Some(check.latest_version),
+                        url: Some(download_url.clone()),
+                        download_url: Some(download_url.clone()),
+                        asset_url: Some(download_url),
+                        current_version: current.to_string(),
+                        asset_name: asset.map(|a| a.name.clone()),
+                        release_url: Some(check.release.html_url.clone()),
+                    });
+                }
+                Err(e) => {
+                    log_stage(format!("update check via API/{via} parse failed: {e}"));
+                    errors.push(format!("api/{via}: {e}"));
+                }
+            },
+            Err(e) => {
+                log_stage(format!("update check via API/{via} failed: {e}"));
+                errors.push(format!("api/{via}: {e}"));
+            }
+        }
+    }
+
+    // Path 3+4: releases/latest redirect -> tag -> canonical
+    // arch installer URL (published naming, verified v1.0.3).
+    for proxy in &proxies {
+        let via = if proxy.is_some() { "tunnel" } else { "direct" };
+        let proxy = proxy.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            net::https_final_url(&net::HttpRequest {
+                method: "GET".to_string(),
+                url: "https://github.com/6ixbidev/Cyber6-Windows/releases/latest".to_string(),
+                headers: vec![(
+                    "User-Agent".to_string(),
+                    format!("Cyber6/{}", env!("CARGO_PKG_VERSION")),
+                )],
+                body: None,
+                timeout: Duration::from_secs(15),
+                proxy,
+                follow_redirects: true,
+                ipv4_only: false,
+                interface: None,
+            })
+        })
+        .await
+        .map_err(|e| format!("request task failed: {e}"))
+        .and_then(|r| r);
+        match result {
+            Ok((_status, _body, final_url)) => {
+                match cyber6_core::update::tag_from_release_redirect(&final_url) {
+                    Some(tag) => {
+                        let version = tag.trim_start_matches(['v', 'V']).to_string();
+                        let available = cyber6_core::update::is_newer(&version, current);
+                        let url = cyber6_core::update::installer_download_url(
+                            "6ixbidev",
+                            "Cyber6-Windows",
+                            &tag,
+                            arch,
+                        );
+                        log_stage(format!(
+                            "update check via redirect/{via}: current {current}, \
+                             latest {version}, available {available}"
+                        ));
+                        return Ok(UpdateInfoDto {
+                            available,
+                            version: Some(version.clone()),
+                            url: Some(url.clone()),
+                            download_url: Some(url.clone()),
+                            asset_url: Some(url),
+                            current_version: current.to_string(),
+                            asset_name: Some(format!("Cyber6-Windows-v{version}-Setup-{arch}.exe")),
+                            release_url: Some(final_url),
+                        });
+                    }
+                    None => {
+                        log_stage(format!(
+                            "update check via redirect/{via}: no tag in final URL"
+                        ));
+                        errors.push(format!("redirect/{via}: no tag"));
+                    }
+                }
+            }
+            Err(e) => {
+                log_stage(format!("update check via redirect/{via} failed: {e}"));
+                errors.push(format!("redirect/{via}: {e}"));
+            }
+        }
+    }
+    Err(format!("update check failed ({})", errors.join("; ")))
+}
+
+/// Download-button command: re-check, then open the
+/// arch-matched installer download in the default browser.
+/// Returns the update info either way; errors honestly when
+/// the browser open fails (never a silent no-op).
+#[tauri::command]
+async fn download_update(state: State<'_, AppState>) -> Result<UpdateInfoDto, String> {
+    let info = check_update_inner(&state).await?;
+    if info.available {
+        let url = info
+            .url
+            .clone()
+            .ok_or("update available but no download URL")?;
+        log_stage(format!(
+            "update download: opening {} ({})",
+            info.asset_name.as_deref().unwrap_or("release page"),
+            info.version.as_deref().unwrap_or("?")
+        ));
+        open_url_internal(&url)?;
+    }
+    Ok(info)
 }
 
 /// Open an https URL in the default browser. window.open is a
 /// no-op inside the Tauri webview, so update downloads and
 /// support links must go through here. Restricted to https
 /// github.com / t.me to avoid an arbitrary-command surface.
+/// No Tauri opener/shell plugin or capability is involved:
+/// this is an app command (registered in the invoke handler)
+/// calling ShellExecuteW directly — the old rundll32
+/// `url.dll,FileProtocolHandler` spawn reported success even
+/// when nothing opened, which was the dead Download button.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    let ok = url.starts_with("https://github.com/")
-        || url.starts_with("https://t.me/");
+    open_url_internal(&url)
+}
+
+fn open_url_internal(url: &str) -> Result<(), String> {
+    let ok = url.starts_with("https://github.com/") || url.starts_with("https://t.me/");
     if !ok {
         return Err("url not allowed".to_string());
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", &url])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let verb = wide("open");
+        let file = wide(url);
+        // SAFETY: NUL-terminated UTF-16 buffers outlive the
+        // call; hwnd/params/dir are null (default browser).
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW returns > 32 on success; <= 32 is an
+        // error code (no association, access denied, ...).
+        if result as isize <= 32 {
+            let code = result as isize;
+            log_stage(format!("open_url failed: ShellExecuteW code {code}"));
+            return Err(format!(
+                "could not open browser (ShellExecuteW code {code})"
+            ));
+        }
+        log_stage("open_url: browser open requested via ShellExecuteW");
     }
     #[cfg(not(windows))]
     {
-        let _ = &url;
+        let _ = url;
     }
     Ok(())
 }
@@ -5623,7 +7817,9 @@ async fn pause_connection(state: State<'_, AppState>) -> Result<ConnStatus, Stri
         let mut conn = state.conn.lock().expect("conn lock");
         match conn.state {
             ConnState::Paused => return Ok(ConnStatus::from(&*conn)), // idempotent
-            ConnState::Connected => {}
+            // Checking: tunnel still up, pause is valid; the
+            // recovery owner is superseded by the pause claim.
+            ConnState::Connected | ConnState::Checking => {}
             other => {
                 return Err(format!(
                     "cannot pause while {other:?}; only a connected tunnel can pause"
@@ -5829,6 +8025,30 @@ async fn switch_owner(state: &AppState, generation: u64, id: &str) -> Result<Con
             .ok_or("profile not found")?;
         (profile, data.settings.clone())
     };
+    // Switching TO a WG/MASQUE scanner profile with AUTO-SCAN
+    // on takes the same scan-first connect path as a fresh
+    // connect (MASQUE always; WARP 24 h cadence inside
+    // connect_owner). Scanner probes must egress direct, so
+    // the old session is torn down first — no rollback for
+    // this branch, exactly like Android disconnect-then-scan.
+    if settings.auto_scan && scanner::is_scanner_profile(&profile) {
+        let final_counters = fetch_final_counters(state).await;
+        finalize_usage(state, final_counters);
+        force_stop_helper(
+            state,
+            "switch to scanner profile teardown",
+            Some(generation),
+        )
+        .await;
+        if owner_cancelled(state, generation) {
+            return Err("cancelled".to_string());
+        }
+        let status = connect_owner(state, generation, id).await?;
+        let mut data = state.data.lock().expect("state lock");
+        data.selected.set(profile.family, Some(id.to_string()));
+        let _ = state.persist(&data);
+        return Ok(status);
+    }
     // Ports of the session being switched away from are reused
     // (teardown frees them before the new core spawns). The
     // claim already moved state to Connecting, so read the
@@ -6187,6 +8407,7 @@ fn run_inner() {
             import_link,
             import_wireguard_conf,
             select_profile,
+            toggle_pin,
             delete_profile,
             update_settings,
             set_titlebar_theme,
@@ -6194,6 +8415,7 @@ fn run_inner() {
             import_backup,
             request_connect,
             request_disconnect,
+            retry_connection,
             connection_status,
             network_info,
             profile_countries,
@@ -6222,6 +8444,7 @@ fn run_inner() {
             cleanup_duplicates,
             cleanup_broken,
             check_update,
+            download_update,
             open_url,
             usage_stats,
             pause_connection,

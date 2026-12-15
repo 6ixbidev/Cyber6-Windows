@@ -164,6 +164,12 @@ pub fn import_backup(text: &str) -> Result<(AppData, usize), String> {
                                 p.name = name.to_string();
                             }
                         }
+                        // Android backup entries carry the pin
+                        // (ProfileJson); restore it.
+                        p.pinned = entry
+                            .get("pinned")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         profiles.push(p);
                     }
                     _ => skipped += 1,
@@ -332,6 +338,7 @@ mod tests {
             created_at: 0,
             tls_fragment: Default::default(),
             last_scan_at_ms: None,
+            pinned: false,
         };
         AppData {
             profiles: vec![profile],
@@ -348,6 +355,7 @@ mod tests {
     #[test]
     fn backup_round_trip_and_locked_url_stripped() {
         let mut data = sample_data();
+        data.profiles[0].pinned = true;
         data.subscriptions[0].url = Some("https://should-not-export.invalid/".into());
         let backup = export_backup(&data, 123);
         assert!(backup.subscriptions[0].url.is_none());
@@ -356,6 +364,10 @@ mod tests {
         let (restored, skipped) = import_backup(&text).unwrap();
         assert_eq!(skipped, 0);
         assert_eq!(restored.profiles.len(), 1);
+        assert!(
+            restored.profiles[0].pinned,
+            "pin must survive backup/restore"
+        );
         assert!(restored.subscriptions.iter().any(|s| s.locked));
     }
 
@@ -401,9 +413,10 @@ mod tests {
 
     #[test]
     fn tolerant_android_shaped_import() {
-        let text = r#"{"app":"Cyber6","version":1,"profiles":[{"name":"A","raw":"vless://u@a.example.com:443#A"},{"name":"broken"}],"subscriptions":[{"name":"S","url":"https://example.com/sub","autoUpdate":true}],"settings":{"lang":"en","theme":"light","iranMode":true}}"#;
+        let text = r#"{"app":"Cyber6","version":1,"profiles":[{"name":"A","raw":"vless://u@a.example.com:443#A","pinned":true},{"name":"broken"}],"subscriptions":[{"name":"S","url":"https://example.com/sub","autoUpdate":true}],"settings":{"lang":"en","theme":"light","iranMode":true}}"#;
         let (data, skipped) = import_backup(text).unwrap();
         assert_eq!(data.profiles.len(), 1);
+        assert!(data.profiles[0].pinned, "Android backup pin must restore");
         assert_eq!(skipped, 1);
         assert!(data.settings.iran_mode);
         assert_eq!(data.settings.language, Language::En);

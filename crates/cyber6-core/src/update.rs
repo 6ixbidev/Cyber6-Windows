@@ -135,6 +135,75 @@ pub fn parse_github_release(text: &str) -> Result<GithubRelease, String> {
     })
 }
 
+/// Strict installer pick for this build's architecture:
+/// `Cyber6-Windows-v{version}-Setup-{arch}.exe` (the published
+/// asset shape, verified against the live v1.0.3 release:
+/// Setup-arm64 / Setup-x64 / Setup-x86 + SHA256SUMS.txt).
+/// Never returns another architecture's installer or the
+/// checksum file — the old substring+extension fallback could
+/// hand an x64 user the arm64 setup (assets list arm64
+/// first) when the x64 asset was missing. `None` means the
+/// caller must fall back to the release page, honestly.
+pub fn pick_installer_asset<'a>(
+    release: &'a GithubRelease,
+    arch: &str,
+) -> Option<&'a ReleaseAsset> {
+    let arch = arch.trim().to_ascii_lowercase();
+    if arch.is_empty() {
+        return None;
+    }
+    let exact_suffix = format!("-setup-{arch}.exe");
+    if let Some(asset) = release
+        .assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(&exact_suffix))
+    {
+        return Some(asset);
+    }
+    // Looser shape: a Setup .exe naming this arch as a token.
+    release.assets.iter().find(|a| {
+        let name = a.name.to_ascii_lowercase();
+        name.ends_with(".exe")
+            && name.contains("setup")
+            && name.split(['-', '_', '.']).any(|token| token == arch)
+    })
+}
+
+/// Canonical installer download URL for a release tag +
+/// architecture, matching the published asset naming. Used
+/// by the no-API fallback (redirect tag discovery) when
+/// api.github.com is unreachable or rate-limited (60 req/h
+/// per IP unauthenticated — shared CGNAT/VPN exits hit it,
+/// which silently killed the on-open check).
+pub fn installer_download_url(owner: &str, repo: &str, tag: &str, arch: &str) -> String {
+    let tag = tag.trim();
+    let version = tag
+        .strip_prefix('v')
+        .or_else(|| tag.strip_prefix('V'))
+        .unwrap_or(tag);
+    format!(
+        "https://github.com/{owner}/{repo}/releases/download/{tag}/Cyber6-Windows-v{version}-Setup-{arch}.exe"
+    )
+}
+
+/// Extract the release tag from a `releases/latest` redirect
+/// target (`.../releases/tag/v1.0.3`). The redirect endpoint
+/// is not API-rate-limited, so it is the fallback discovery
+/// path when the API check fails.
+pub fn tag_from_release_redirect(final_url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let start = final_url.find(marker)? + marker.len();
+    let tag = final_url[start..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() || parse_version(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
 /// Pick a download asset: first asset whose name contains any
 /// of `preferred` substrings (in preference order,
 /// case-insensitive), else the first asset whose name ends
@@ -358,6 +427,53 @@ mod tests {
         assert!(!check.update_available);
         let draft = RELEASE_JSON.replace("\"draft\": false", "\"draft\": true");
         assert!(!check_for_update(&draft, "0.1.0").unwrap().update_available);
+    }
+
+    #[test]
+    fn installer_pick_is_arch_strict_v103_shape() {
+        // Live v1.0.3 asset order/names (arm64 listed first).
+        let json = r#"{
+            "tag_name": "v1.0.3",
+            "html_url": "https://github.com/6ixbidev/Cyber6-Windows/releases/tag/v1.0.3",
+            "assets": [
+                {"name": "Cyber6-Windows-v1.0.3-Setup-arm64.exe",
+                 "browser_download_url": "https://github.com/6ixbidev/Cyber6-Windows/releases/download/v1.0.3/Cyber6-Windows-v1.0.3-Setup-arm64.exe"},
+                {"name": "Cyber6-Windows-v1.0.3-Setup-x64.exe",
+                 "browser_download_url": "https://github.com/6ixbidev/Cyber6-Windows/releases/download/v1.0.3/Cyber6-Windows-v1.0.3-Setup-x64.exe"},
+                {"name": "Cyber6-Windows-v1.0.3-Setup-x86.exe",
+                 "browser_download_url": "https://github.com/6ixbidev/Cyber6-Windows/releases/download/v1.0.3/Cyber6-Windows-v1.0.3-Setup-x86.exe"},
+                {"name": "Cyber6-Windows-v1.0.3-SHA256SUMS.txt",
+                 "browser_download_url": "https://github.com/6ixbidev/Cyber6-Windows/releases/download/v1.0.3/Cyber6-Windows-v1.0.3-SHA256SUMS.txt"}
+            ]
+        }"#;
+        let release = parse_github_release(json).unwrap();
+        for arch in ["x64", "x86", "arm64"] {
+            let picked = pick_installer_asset(&release, arch).unwrap();
+            assert!(
+                picked.name.ends_with(&format!("-Setup-{arch}.exe")),
+                "{arch}"
+            );
+            assert_eq!(
+                picked.browser_download_url,
+                installer_download_url("6ixbidev", "Cyber6-Windows", "v1.0.3", arch)
+            );
+        }
+        // Missing arch asset: None, never another arch / sums.
+        let mut no_x64 = release.clone();
+        no_x64.assets.retain(|a| !a.name.contains("x64"));
+        assert!(pick_installer_asset(&no_x64, "x64").is_none());
+        assert!(pick_installer_asset(&release, "").is_none());
+        // Redirect fallback tag discovery.
+        assert_eq!(
+            tag_from_release_redirect(
+                "https://github.com/6ixbidev/Cyber6-Windows/releases/tag/v1.0.3"
+            )
+            .as_deref(),
+            Some("v1.0.3")
+        );
+        assert!(tag_from_release_redirect("https://github.com/x/y/releases").is_none());
+        assert!(is_newer("1.0.3", "1.0.2"));
+        assert!(!is_newer("1.0.3", "1.0.3"));
     }
 
     #[test]

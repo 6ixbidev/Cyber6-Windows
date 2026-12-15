@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { strings, Strings } from "./i18n";
 import cyber6Logo from "./assets/cyber6-logo.png";
 import { FlagIcon, NameWithFlags, countryCodeFromName } from "./flags";
-import { applyPingToProfiles, mergeCountry, pingBand, resortBucket, rowPingState, sortByPingLive } from "./rowState";
+import { applyPingToProfiles, ipPointBand, mergeCountry, orderSelectedPinned, pingBand, resortBucket, rowPingState, shortenIp, sortByPingLive } from "./rowState";
 import {
   AppData, ConnState, ConnStatus, Family, Language, NetworkInfo, PingOutcome, PingProgressEvent,
   PickedApp, PingResult, Profile, ProfileCountry, Protocol, RoutingRule, ScanHit, ScanProgressEvent, Settings, SniHit,
@@ -430,6 +430,89 @@ function Glyph({ kind, size = 22 }: { kind: string; size?: number }) {
   );
 }
 
+/** One config card, memoized with a stable key (profile id) and
+ *  stable callbacks: select/pin reorders reuse the same DOM
+ *  nodes — no flicker, no vanish, no entry-animation replay.
+ *  The small pushpin sits at the card's physical top-right in
+ *  its own touch area, clear of the Details button (the card
+ *  reserves a right column for it in styles.css); pinned cards
+ *  get a brighter border + glow. */
+const ConfigCard = memo(function ConfigCard({ p, isSel, builtin, section, outcome,
+  testing, pinging, countryCode, countryLabel, t,
+  onSelect, onPin, onDetails, onPing, onContext, registerRef }: {
+  p: Profile; isSel: boolean; builtin: boolean; section: Family;
+  outcome?: PingOutcome; testing: boolean; pinging: boolean;
+  countryCode?: string | null; countryLabel: string; t: Strings;
+  onSelect: (p: Profile) => void; onPin: (p: Profile) => void;
+  onDetails: (id: string) => void; onPing: (id: string) => void;
+  onContext: (p: Profile) => void;
+  registerRef: (id: string, el: HTMLDivElement | null) => void;
+}) {
+  const rp = rowPingState(section, testing, outcome, p.pingMs);
+  return (
+    <div ref={(el) => registerRef(p.id, el)}
+      className={`config${isSel ? " selected" : ""}${p.pinned ? " pinned" : ""}`}
+      onClick={() => onSelect(p)} role="button" tabIndex={0}
+      onKeyDown={(e) => e.key === "Enter" && onSelect(p)}
+      onContextMenu={(e) => { e.preventDefault(); onContext(p); }}>
+      <button type="button" className={p.pinned ? "pin-btn pinned" : "pin-btn"}
+        aria-pressed={!!p.pinned} aria-label={p.pinned ? t.unpin : t.pin}
+        title={p.pinned ? t.unpin : t.pin}
+        onClick={(e) => { e.stopPropagation(); onPin(p); }}
+        onKeyDown={(e) => e.stopPropagation()}
+        onContextMenu={(e) => e.stopPropagation()}>
+        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden>
+          <path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4v2h7v7h2v-7h7v-2h-1c-1.66 0-3-1.34-3-3z"
+            fill={p.pinned ? "currentColor" : "none"}
+            stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+        </svg>
+      </button>
+      {!builtin && (
+        <span className="proto-icon" style={{ color: TINT[BADGE[p.protocol]], borderColor: TINT[BADGE[p.protocol]], background: `${TINT[BADGE[p.protocol]]}26` }}>
+          {GLYPH[BADGE[p.protocol]]}
+        </span>
+      )}
+      <div className="config-main">
+        <strong><NameWithFlags name={p.name} /></strong>
+        <small dir="ltr">{p.server}:{p.port}</small>
+        <span className="config-meta">
+          <span className="config-country">
+            <FlagIcon code={countryCode} />
+            <span>{countryLabel}</span>
+          </span>
+          {/* Ping state on EVERY V2Ray row, built-in
+              subscription rows included (v0.2.9). */}
+          {rp.visible && (<>
+            <span className="pdot" style={{
+              background: rp.kind === "testing" ? "var(--neon)"
+                : rp.kind === "failed" ? "var(--red)" : pingColor(rp.ms) }} />
+            {!builtin && BADGE[p.protocol]}
+            <span style={{ color: rp.kind === "delay" ? pingColor(rp.ms)
+              : rp.kind === "failed" ? "var(--red)" : undefined }}>
+              {!builtin ? " · " : ""}{rp.kind === "testing" ? t.testing
+                : rp.kind === "failed" ? t.testFailed
+                : rp.kind === "delay" ? `${rp.ms} ms` : t.notTested}
+            </span>
+          </>)}
+        </span>
+      </div>
+      <div className="config-actions">
+        <button className="outline small" onClick={(e) => { e.stopPropagation(); onDetails(p.id); }}>
+          {t.details} ›</button>
+        {section === "v2ray" && (
+          <button className="outline small" disabled={testing || pinging}
+            onClick={(e) => { e.stopPropagation(); onPing(p.id); }}>
+            {testing ? "…" : t.pingBtn}</button>
+        )}
+        {/* Spacer keeps card height identical selected or not,
+            so selecting never clips/shifts the list. */}
+        <span className="selected-mark" style={{ visibility: isSel ? "visible" : "hidden" }}>
+          ✓ {t.selected}</span>
+      </div>
+    </div>
+  );
+});
+
 type View = "home" | "profiles" | "general" | "routing" | "v2raySettings" | "wgSettings"
   | "masqueSettings" | "support" | "backup" | "speed" | "usage" | "scanner" | "masqueEndpoints" | "masqueSni" | "detail" | "log";
 
@@ -474,6 +557,27 @@ export default function App() {
   const [view, setView] = useState<View>("home");
   const [drawer, setDrawer] = useState(false);
   const [conn, setConn] = useState<ConnState>("disconnected");
+  const [scanLabel, setScanLabel] = useState("");
+  /* Health verdict (Android healthFailReason/healthRetryAt):
+     named reason + retry countdown under the hero title,
+     Retry button skips the countdown. retryIn ticks locally
+     each second and re-syncs from every backend poll. */
+  const [failReason, setFailReason] = useState<"noInternet" | "configDead" | null>(null);
+  const [retryIn, setRetryIn] = useState<number | null>(null);
+  const [failTunnelUp, setFailTunnelUp] = useState(false);
+  const [smartTesting, setSmartTesting] = useState(false);
+  const applyVerdict = (st: ConnStatus) => {
+    setFailReason((cur) => (cur === (st.failReason ?? null) ? cur : (st.failReason ?? null)));
+    setRetryIn((cur) => (cur === (st.retryInSecs ?? null) ? cur : (st.retryInSecs ?? null)));
+    setFailTunnelUp((cur) => (cur === !!st.failTunnelUp ? cur : !!st.failTunnelUp));
+    setSmartTesting((cur) => (cur === !!st.smartTesting ? cur : !!st.smartTesting));
+  };
+  useEffect(() => {
+    if (retryIn == null || retryIn <= 0) return;
+    const id = window.setInterval(
+      () => setRetryIn((cur) => (cur == null ? cur : Math.max(0, cur - 1))), 1000);
+    return () => window.clearInterval(id);
+  }, [retryIn != null]);
   const [connectedId, setConnectedId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [noticeOk, setNoticeOk] = useState(false);
@@ -485,7 +589,11 @@ export default function App() {
   const [scannerId, setScannerId] = useState<string | null>(null);
   const [group, setGroup] = useState<string>("all"); // all | manual | subscription id
   const [search, setSearch] = useState("");
-  const [sort, setSort] = useState<"default" | "ping" | "name">("default");
+  /* Sort mode lives in persisted Settings (backend data.json),
+     so closing and reopening the app restores the same sort. */
+  const sort = data.settings.configSortMode ?? "default";
+  const setSort = (mode: "default" | "ping" | "name") =>
+    updateSettings({ configSortMode: mode });
   const [pinging, setPinging] = useState(false);
   const [pingOutcomes, setPingOutcomes] = useState<Record<string, PingOutcome>>({});
   const [pingTesting, setPingTesting] = useState<ReadonlySet<string>>(new Set());
@@ -519,14 +627,19 @@ export default function App() {
   const [busy, setBusy] = useState("");
   const [, setHelperOk] = useState<boolean | null>(null);
   const [appVersion, setAppVersion] = useState(__APP_VERSION__);
+  /* Update prompt: a real dialog that stays until the user
+     chooses Download/Later — the old auto-check only toasted
+     (auto-dismissed in seconds, no way to act on it), so an
+     available update on app open was effectively invisible. */
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateOpening, setUpdateOpening] = useState(false);
   const updateCheckedRef = useRef(false);
   useEffect(() => {
     if (!inTauri || updateCheckedRef.current) return;
     updateCheckedRef.current = true;
     invoke<UpdateInfo>("check_update").then((info) => {
-      if (info.available) say(`${t.updateAvailable}: v${info.version ?? ""}`, true);
-    }).catch(() => undefined);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      if (info.available) setUpdateInfo(info);
+    }).catch(() => undefined); // auto-check failure stays silent (offline etc.)
   }, []);
   useEffect(() => {
     if (!inTauri) return;
@@ -554,6 +667,18 @@ export default function App() {
   const pingRun = useRef<{ id: number; cancelled: boolean; ids: Set<string> }>({ id: 0, cancelled: false, ids: new Set() });
   const lastResortBucket = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  /* Config-list scroll preservation across select/pin reorders:
+     capture the scroller's scrollTop before the reorder and
+     restore it in a layout effect after — the list must not
+     jump, flicker or replay any entry animation. */
+  const mainRef = useRef<HTMLElement | null>(null);
+  const pendingListScrollRef = useRef<number | null>(null);
+  const pingingRef = useRef(false);
+  const preserveListScroll = useCallback(() => {
+    pendingListScrollRef.current = mainRef.current?.scrollTop ?? null;
+    // Kill any in-flight row glide so select/pin never animates.
+    rowRefs.current.forEach((el) => el.getAnimations?.().forEach((a) => a.cancel()));
+  }, []);
   const prevRowRects = useRef(new Map<string, number>());
   const prevRowOrder = useRef<string>("");
   const connRef = useRef<ConnState>("disconnected");
@@ -607,7 +732,7 @@ export default function App() {
     if (!Number.isFinite(s.sessionElapsedSecs)) return;
     sessionSyncRef.current = { id: s.profileId ?? null, state: s.state, at: Date.now() };
     const elapsed = Math.max(0, Math.floor(s.sessionElapsedSecs));
-    setSessionSec((prev) => (prev === elapsed ? prev : elapsed));
+    setSessionSec((prev) => (prev === elapsed || (elapsed === 0 && s.state === "scanning" && prev > 0) ? prev : elapsed));
   };
 
   /* theme: System resolves via prefers-color-scheme, live-updated */
@@ -637,6 +762,9 @@ export default function App() {
       else localStorage.setItem("cyber6-windows-overlay", JSON.stringify({
         theme: data.settings.theme,
         perProcessMode: data.settings.perProcessMode ?? "all",
+        // Instant restore on launch; backend Settings (loaded by
+        // refresh) remains authoritative for the sort mode.
+        configSortMode: data.settings.configSortMode ?? "default",
       }));
     } catch { /* storage unavailable */ }
   }, [data]);
@@ -659,12 +787,20 @@ export default function App() {
     }
     if (fresh) setData((d) => ({
       ...fresh,
-      // A ping result that already landed via `ping-progress` must
-      // not flicker away if the backend snapshot has not stored it.
       profiles: fresh.profiles.map((fp) => {
-        if (fp.pingMs != null) return fp;
         const local = d.profiles.find((x) => x.id === fp.id);
-        return local?.pingMs != null ? { ...fp, pingMs: local.pingMs } : fp;
+        let merged = fp;
+        // A ping result that already landed via `ping-progress`
+        // must not flicker away (see above); same for an
+        // optimistic pin toggle the snapshot predates.
+        if (merged.pingMs == null && local?.pingMs != null)
+          merged = { ...merged, pingMs: local.pingMs };
+        if (merged.pinned === undefined && local?.pinned)
+          merged = { ...merged, pinned: local.pinned };
+        // Reuse the local object when nothing changed so memoized
+        // config rows don't re-render on every refresh.
+        if (local && JSON.stringify(local) === JSON.stringify(merged)) return local;
+        return merged;
       }),
       settings: {
         ...fresh.settings, shareVpn: false, shareHttp: false,
@@ -688,6 +824,7 @@ export default function App() {
     invoke<ConnStatus>("connection_status").then((s) => {
       connRef.current = s.state; connectedIdRef.current = s.profileId ?? null;
       setConn(s.state); setConnectedId(s.profileId ?? null);
+      setScanLabel(s.scanLabel ?? ""); applyVerdict(s);
       syncSessionFromBackend(s);
       const { sample } = nextTraffic(null, s, Date.now());
       lastTraffic.current = sample;
@@ -697,7 +834,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!inTauri || (conn !== "connected" && conn !== "paused" && conn !== "connecting")) return;
+    if (!inTauri || (conn !== "connected" && conn !== "paused" && conn !== "connecting"
+      && conn !== "checking" && conn !== "scanning" && conn !== "failed")) return;
     const id = window.setInterval(() => {
       const seq = ++trafficPollSeq.current;
       invoke<ConnStatus>("connection_status").then((s) => {
@@ -710,13 +848,17 @@ export default function App() {
         // re-render the tree (and never disturb the hero ring).
         const prevState = connRef.current;
         if (connRef.current !== s.state) { connRef.current = s.state; setConn(s.state); }
+        setScanLabel((cur) => (cur === (s.scanLabel ?? "") ? cur : (s.scanLabel ?? "")));
+        applyVerdict(s);
         const pid = s.profileId ?? null;
         if (connectedIdRef.current !== pid) { connectedIdRef.current = pid; setConnectedId(pid); }
         // Auto-recovery (30s no download) may switch config /
         // apply a rescan winner in the background: reload data
         // so Selected + list match the backend selection.
-        if ((prevState === "connecting" && s.state === "connected") ||
-            (pid != null && prevState === "connected" && s.state === "connecting")) refresh();
+        if (((prevState === "connecting" || prevState === "scanning" || prevState === "checking")
+              && s.state === "connected") ||
+            (pid != null && prevState === "connected"
+              && (s.state === "connecting" || s.state === "scanning"))) refresh();
         // Authoritative elapsed on EVERY poll: a backend-side
         // switch/Smart re-pick/resume shows its reset value here,
         // never the previous session's carried-over time.
@@ -728,11 +870,11 @@ export default function App() {
           downRate: rates ? rates.downRate : tr.downRate,
           upRate: rates ? rates.upRate : tr.upRate,
         }));
-        if (s.state === "failed") say(t.failed);
+        if (s.state === "failed" && prevState !== "failed" && !s.failReason) say(t.failed);
       }).catch(() => undefined);
       invoke<string[]>("get_stage_log").then((lines) =>
         setLogCount((c) => (c === lines.length ? c : lines.length))).catch(() => undefined);
-    }, 2000);
+    }, 1000);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conn]);
@@ -740,7 +882,7 @@ export default function App() {
   /* Local 1 s tick between backend syncs; paused freezes (the
      backend resets on resume, mirrored below). */
   useEffect(() => {
-    if (conn !== "connected") return;
+    if (conn !== "connected" && conn !== "checking" && conn !== "scanning") return;
     const id = window.setInterval(() => setSessionSec((s) => s + 1), 1000);
     return () => window.clearInterval(id);
   }, [conn]);
@@ -766,6 +908,7 @@ export default function App() {
   }, [conn, connectedId]);
 
   useEffect(() => { connRef.current = conn; connectedIdRef.current = connectedId; }, [conn, connectedId]);
+  useEffect(() => { pingingRef.current = pinging; }, [pinging]);
 
   /* Direct/exit network info for the NETWORK | COUNTRY columns
      (Android DirectInfo/ExitInfo): fetched on launch and on every
@@ -782,7 +925,8 @@ export default function App() {
       invoke<NetworkInfo>("network_info").then((info) => {
         if (dead) return;
         if (`${connRef.current}:${connectedIdRef.current ?? ""}` !== key
-          && connRef.current !== "connecting") return;
+          && connRef.current !== "connecting" && connRef.current !== "checking"
+          && connRef.current !== "scanning") return;
         setNetInfo(info);
       }).catch(() => undefined).finally(() => { if (!dead) setNetLoading(false); });
     };
@@ -837,9 +981,10 @@ export default function App() {
       }
     }
     if (effectiveSort === "name") list = [...list].sort((a, b) => a.name.localeCompare(b.name));
-    // Selected config always first, in every state (Android rule).
-    const sel = list.find((p) => p.id === data.selected[section]);
-    return sel ? [sel, ...list.filter((p) => p.id !== sel.id)] : list;
+    // Every sort: selected first, then pinned, then the rest
+    // (ping sort already partitions this way; re-applying is
+    // idempotent and also covers the live-order snapshot).
+    return orderSelectedPinned(list, data.selected[section]);
   }, [groupedProfiles, data.selected, section, search, sort, pinging, pingTesting, pingOutcomes, livePingOrder]);
 
   /* Android live re-sort cadence: after every 5 completed ping
@@ -858,12 +1003,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pingBucket, pinging]);
 
-  /* FLIP: rows glide to their new slot on a live re-sort. */
+  /* FLIP: rows glide to their new slot ONLY on a live ping
+     re-sort. Select/pin reorders are instant — no glide, no
+     entry-animation replay, no vanish/flicker — and the list
+     scroll position is restored exactly (preserveListScroll). */
   const rowOrderKey = sectionProfiles.map((p) => p.id).join(",");
   useLayoutEffect(() => {
+    if (pendingListScrollRef.current != null && mainRef.current) {
+      mainRef.current.scrollTop = pendingListScrollRef.current;
+      pendingListScrollRef.current = null;
+    }
     const rects = new Map<string, number>();
     rowRefs.current.forEach((el, id) => rects.set(id, el.getBoundingClientRect().top));
-    if (view === "profiles" && prevRowOrder.current && prevRowOrder.current !== rowOrderKey) {
+    if (pingingRef.current && view === "profiles" && prevRowOrder.current && prevRowOrder.current !== rowOrderKey) {
       rowRefs.current.forEach((el, id) => {
         const prev = prevRowRects.current.get(id);
         const now = rects.get(id);
@@ -913,9 +1065,28 @@ export default function App() {
   }
 
   function selectProfile(id: string) {
+    preserveListScroll();
     const p = data.profiles.find((x) => x.id === id);
     if (p) { setData((d) => ({ ...d, selected: { ...d.selected, [p.family]: id } })); setSection(p.family); }
     if (inTauri) invoke("select_profile", { id }).catch((e) => say(String(e)));
+  }
+
+  /* Pin toggle: optimistic local flip (row reorders to
+     selected → pinned → rest instantly, scroll preserved, no
+     animation), backend `toggle_pin` persists it; a backend
+     error reverts the flip and says so — never silent. */
+  function togglePin(p: Profile) {
+    preserveListScroll();
+    const next = !p.pinned;
+    setData((d) => ({ ...d, profiles: d.profiles.map((x) =>
+      x.id === p.id ? { ...x, pinned: next } : x) }));
+    if (!inTauri) return; // browser dev: localStorage persists it
+    invoke("toggle_pin", { id: p.id }).catch((e) => {
+      preserveListScroll();
+      setData((d) => ({ ...d, profiles: d.profiles.map((x) =>
+        x.id === p.id ? { ...x, pinned: !next } : x) }));
+      say(String(e));
+    });
   }
 
   async function importText(text: string): Promise<number> {
@@ -958,19 +1129,33 @@ export default function App() {
      itself a few times behind a clean "retrying" notice instead of
      surfacing the raw guard message or failing instantly. */
   function toggleConnect() {
-    if (conn === "connecting") {
-      // Debounce: a press within 700 ms of starting is the second
-      // half of a double-click, not an intentional cancel.
-      if (Date.now() - connectStartedAtRef.current < 700) return;
+    if (conn === "connecting" || conn === "checking" || conn === "scanning") {
+      // Tap while Connecting (V2Ray) or Scanning/Connecting
+      // (WireGuard/MASQUE) cancels immediately — no debounce
+      // window may swallow the user's cancel. Land blue
+      // Disconnected, never red; stop Smart, scan and engines.
       if (connectTimer.current) window.clearTimeout(connectTimer.current);
       connectGenRef.current++;
       manualCancelRef.current = true;
-      setConn("disconnected"); say("");
-      if (inTauri) { invoke("cancel_smart").catch(() => undefined); invoke("request_disconnect").catch(() => undefined); }
+      // Synchronous: an in-flight status poll landing before
+      // the conn effect runs must not resurrect Connecting/
+      // Scanning/Failed over the blue Disconnected.
+      connRef.current = "disconnected";
+      setFailReason(null); setRetryIn(null); setFailTunnelUp(false); setSmartTesting(false);
+      setConn("disconnected"); setScanLabel(""); say("");
+      if (inTauri) {
+        invoke("cancel_smart").catch(() => undefined);
+        invoke("cancel_scan").catch(() => undefined);
+        invoke("request_disconnect").catch(() => undefined);
+      }
       return;
     }
-    if (conn === "connected" || conn === "paused") {
+    if (conn === "connected" || conn === "paused"
+      || (conn === "failed" && failTunnelUp)) {
+      // Red health verdict with the tunnel still up: the hero
+      // button is Disconnect (Android), not a fresh connect.
       connectGenRef.current++;
+      setFailReason(null); setRetryIn(null); setFailTunnelUp(false);
       setConn("disconnected"); setConnectedId(null);
       setTraffic({ down: 0, up: 0, downRate: 0, upRate: 0 }); lastTraffic.current = null;
       if (inTauri) invoke("request_disconnect").catch((e) => say(String(e)));
@@ -1040,6 +1225,8 @@ export default function App() {
   async function switchToSelected() {
     if (!selected || selected.id === connectedId) return;
     if (!inTauri) { say(t.tauriOnly); return; }
+    manualCancelRef.current = false;
+    connectStartedAtRef.current = Date.now();
     setConn("connecting");
     try {
       await invoke("switch_profile", { id: selected.id });
@@ -1251,6 +1438,21 @@ export default function App() {
     || (netInfo?.ip6 ?? netInfo?.ipv6)?.trim()
     || (netLoading ? "…" : "—");
   const ipIsV6 = ipLabel.includes(":");
+  /* Long IPv6 shortened with a middle «…» (≤18 chars, full
+     address in the tooltip) so the IP Point line under it
+     always shows instead of being pushed/wrapped away. */
+  const ipDisplay = ipIsV6 ? shortenIp(ipLabel) : ipLabel;
+  /* «IP Point: N» under the IP, number coloured by band
+     (80+ green / 55–79 yellow / 35–54 orange / <35 red);
+     «…» while loading, «—» when unknown. A known score stays
+     put during background refreshes (no … flicker). */
+  const ipPoint = netInfo?.ipPoint;
+  const ipPointText = typeof ipPoint === "number" && Number.isFinite(ipPoint)
+    ? String(Math.round(ipPoint)) : netLoading ? "…" : "—";
+  const ipPointColor = typeof ipPoint === "number" && Number.isFinite(ipPoint)
+    ? { green: "var(--good)", yellow: "var(--ping-yellow)",
+        orange: "var(--ping-orange)", red: "var(--red)" }[ipPointBand(ipPoint)]
+    : "var(--muted)";
   const sessionLabel = sessionSec >= 3600
     ? `${Math.floor(sessionSec / 3600)}:${String(Math.floor(sessionSec / 60) % 60).padStart(2, "0")}:${String(sessionSec % 60).padStart(2, "0")}`
     : `${String(Math.floor(sessionSec / 60)).padStart(2, "0")}:${String(sessionSec % 60).padStart(2, "0")}`;
@@ -1258,15 +1460,46 @@ export default function App() {
   // hero button becomes SWITCH (purple) to this family's selection.
   const switchTarget = conn === "connected" && connectedProfile
     && connectedProfile.family !== section ? selected : undefined;
+  /* Whole-hero state colours (Android): Scanning = orange,
+     Checking = yellow — ring, status, cards and selected line
+     all take ringColor / the hero state class below. */
   const ringColor = switchTarget ? "var(--purple)"
+    : conn === "scanning" ? "var(--scan-orange)"
+    : conn === "checking" ? "var(--check-yellow)"
     : conn === "connected" ? "var(--green)" : conn === "failed" ? "var(--red)"
     : conn === "paused" ? "var(--purple)" : "var(--neon)";
-  const ringLabel = conn === "connecting" ? t.connectingWord
+  const ringLabel = conn === "scanning" ? t.scanningBtn
+    : conn === "checking" ? t.checkingWord
+    : conn === "connecting" ? t.connectingWord
     : switchTarget ? t.switchBtn
-    : conn === "connected" || conn === "paused" ? t.disconnect : t.connect;
+    : conn === "connected" || conn === "paused"
+      || (conn === "failed" && failTunnelUp) ? t.disconnect : t.connect;
   const heroPressRef = useRef<() => void>(() => undefined);
   heroPressRef.current = () => { if (switchTarget) switchToSelected(); else toggleConnect(); };
   const heroPress = useCallback(() => heroPressRef.current(), []);
+  /* Stable callbacks for memoized ConfigCards: identity never
+     changes, so select/pin reorders reuse row DOM as-is. */
+  const cardHandlersRef = useRef<{
+    select: (p: Profile) => void; pin: (p: Profile) => void;
+    details: (id: string) => void; ping: (id: string) => void;
+    context: (p: Profile) => void;
+  }>({
+    select: () => undefined, pin: () => undefined,
+    details: () => undefined, ping: () => undefined,
+    context: () => undefined,
+  });
+  cardHandlersRef.current = {
+    select: selectFromList, pin: togglePin, details: openDetail,
+    ping: (id: string) => { void runPing([id]); }, context: deleteProfile,
+  };
+  const cardOnSelect = useCallback((p: Profile) => cardHandlersRef.current.select(p), []);
+  const cardOnPin = useCallback((p: Profile) => cardHandlersRef.current.pin(p), []);
+  const cardOnDetails = useCallback((id: string) => cardHandlersRef.current.details(id), []);
+  const cardOnPing = useCallback((id: string) => cardHandlersRef.current.ping(id), []);
+  const cardOnContext = useCallback((p: Profile) => cardHandlersRef.current.context(p), []);
+  const registerRowRef = useCallback((id: string, el: HTMLDivElement | null) => {
+    if (el) rowRefs.current.set(id, el); else rowRefs.current.delete(id);
+  }, []);
 
   /* Hero PING-card tap (Android onPingCardTapped): V2Ray
      re-measures; WireGuard/MASQUE are inert with a soft pulse
@@ -1282,16 +1515,30 @@ export default function App() {
      door to the profiles (list) screen; bottom-nav tabs only
      switch the family context and always land on home. */
   function homeView() {
-    const live = conn === "connected" || conn === "paused" ? connectedProfile : undefined;
+    const live = conn === "connected" || conn === "paused"
+      || (conn === "failed" && failTunnelUp) ? connectedProfile
+      : (conn === "checking" || conn === "scanning")
+        && (sessionSec > 0 || traffic.down + traffic.up > 0)
+        ? connectedProfile : undefined;
     const liveIsV2ray = live?.family === "v2ray";
-    const statusTitle = conn === "connecting" && section === "v2ray" && data.settings.smartConnect
+    const statusTitle = conn === "scanning" ? t.scanningWord
+      : conn === "checking" ? t.checking
+      : conn === "connecting" && smartTesting
       ? t.smartTesting : t[conn];
-    const statusSub = conn === "connecting"
+    /* Named health reason + retry countdown (Android
+       statusSub): no-internet waits yellow, config-dead is
+       red; never the "secure" sub-line on a verdict. */
+    const verdictSub = failReason
+      ? (failReason === "noInternet" ? t.failNoInternet : t.failConfigDead)
+        + (retryIn != null ? ` · ${t.retryIn.replace("{n}", String(retryIn))}` : "")
+      : null;
+    const statusSub = verdictSub ?? (conn === "checking" ? t.checking
+      : conn === "connecting" || conn === "scanning"
       ? (selected ? <NameWithFlags name={selected.name} /> : "")
       : live ? (live.id !== selected?.id
         ? <><NameWithFlags name={live.name} />{" · "}{t.secureSub}</> : t.secureSub)
-      : conn === "failed" ? ""
-      : selected ? t.tapToConnect : t.importToBegin;
+      : conn === "failed" ? t.failConfigDead
+      : selected ? t.tapToConnect : t.importToBegin);
     const pingMs = live ? (pingOutcomes[live.id]?.kind === "delay"
       ? (pingOutcomes[live.id] as { ms: number }).ms : live.pingMs) : undefined;
     const pingFailed = live != null && (pingOutcomes[live.id]?.kind === "failed"
@@ -1309,14 +1556,16 @@ export default function App() {
           <span className="country-name">{countryLabel}</span>
         </strong>
         <span className={ipIsV6 ? "info-sub num ip-v6" : "info-sub num"} dir="ltr" title={ipLabel}>
-          {ipIsV6
-            ? ipLabel.split(":").map((part, i, arr) => (
-              <span key={i}>{part}{i < arr.length - 1 ? <>:<wbr /></> : null}</span>))
-            : ipLabel}
+          {ipDisplay}
+        </span>
+        <span className="info-sub num ip-point" dir="ltr">
+          IP Point: <span style={{ color: ipPointColor }}>{ipPointText}</span>
         </span></div>
     );
     return (
-      <section className="hero">
+      <section className={conn === "scanning" || conn === "checking"
+          ? `hero hero-state state-${conn}` : "hero"}
+        style={{ "--state-accent": ringColor } as React.CSSProperties}>
         {/* Cards side, exact Android hero order (MainActivity
             compact bottom group): Selected line ABOVE both card
             groups, Download/Upload ABOVE the info card
@@ -1394,15 +1643,31 @@ export default function App() {
         {/* Connect side: ring, status title (+ timer beside it only
             while connected), sub-line — Android hero order. */}
         <div className="home-connect">
-          <HeroRing mode={conn === "connecting" ? "connecting" : conn === "connected" ? "connected"
+          <HeroRing mode={conn === "connecting" || conn === "checking" || conn === "scanning"
+              ? "connecting" : conn === "connected" ? "connected"
               : conn === "failed" ? "error" : "idle"}
             accent={ringColor} label={ringLabel}
-            ariaLabel={conn === "connecting" ? t.cancel : ringLabel} onPress={heroPress} />
+            ariaLabel={conn === "connecting" || conn === "checking" || conn === "scanning"
+              ? t.cancel : ringLabel} onPress={heroPress} />
+          {/* Scan label directly under the button (Android:
+              «Scanning Endpoints» / «Scanning SNI»); the empty
+              placeholder keeps the status row from jumping. */}
+          {conn === "scanning" && (
+            <div className="scan-label" style={{ color: ringColor }}>{scanLabel || "\u00a0"}</div>
+          )}
           <div className="status-row">
             <span className={`status ${conn}`} style={{ color: ringColor }}>{statusTitle}</span>
             {live && <span className="session num" style={{ color: ringColor }}>{sessionLabel}</span>}
           </div>
           <div className="status-sub">{statusSub}</div>
+          {failReason && (
+            <button className="retry-btn" onClick={() => {
+              setRetryIn(null);
+              if (inTauri) invoke<ConnStatus>("retry_connection")
+                .then((st) => { setConn(st.state); applyVerdict(st); })
+                .catch(() => undefined);
+            }}>{t.retryNow}</button>
+          )}
         </div>
 
       </section>
@@ -1570,67 +1835,16 @@ export default function App() {
             <span className="auto-value" style={{ color: smartOn ? "var(--green)" : "var(--muted)" }}>
               {smartOn ? t.on : t.off}</span>
           </button>
-          {sectionProfiles.map((p) => {
-            const outcome = pingOutcomes[p.id];
-            const testing = pingTesting.has(p.id);
-            const builtin = isBuiltin(p);
-            const isSel = p.id === data.selected[section];
-            return (
-              <div key={p.id} ref={(el) => {
-                  if (el) rowRefs.current.set(p.id, el);
-                  else rowRefs.current.delete(p.id);
-                }} className={isSel ? "config selected" : "config"}
-                onClick={() => selectFromList(p)} role="button" tabIndex={0}
-                onKeyDown={(e) => e.key === "Enter" && selectFromList(p)}
-                onContextMenu={(e) => { e.preventDefault(); deleteProfile(p); }}>
-                {!builtin && (
-                  <span className="proto-icon" style={{ color: TINT[BADGE[p.protocol]], borderColor: TINT[BADGE[p.protocol]], background: `${TINT[BADGE[p.protocol]]}26` }}>
-                    {GLYPH[BADGE[p.protocol]]}
-                  </span>
-                )}
-                <div className="config-main">
-                  <strong><NameWithFlags name={p.name} /></strong>
-                  <small dir="ltr">{p.server}:{p.port}</small>
-                  <span className="config-meta">
-                    <span className="config-country">
-                      <FlagIcon code={countries[p.id]?.code ?? countryCodeFromName(p.name)} />
-                      <span>{localizedCountry(countries[p.id], p.name)}</span>
-                    </span>
-                    {/* Ping state on EVERY V2Ray row, built-in
-                        subscription rows included (v0.2.9: gating
-                        this on !builtin made Test all look like it
-                        only added the country and did nothing). */}
-                    {(() => {
-                      const rp = rowPingState(section, testing, outcome, p.pingMs);
-                      if (!rp.visible) return null;
-                      return (<>
-                        <span className="pdot" style={{
-                          background: rp.kind === "testing" ? "var(--neon)"
-                            : rp.kind === "failed" ? "var(--red)" : pingColor(rp.ms) }} />
-                        {!builtin && BADGE[p.protocol]}
-                        <span style={{ color: rp.kind === "delay" ? pingColor(rp.ms)
-                          : rp.kind === "failed" ? "var(--red)" : undefined }}>
-                          {!builtin ? " · " : ""}{rp.kind === "testing" ? t.testing
-                            : rp.kind === "failed" ? t.testFailed
-                            : rp.kind === "delay" ? `${rp.ms} ms` : t.notTested}
-                        </span>
-                      </>);
-                    })()}
-                  </span>
-                </div>
-                <div className="config-actions">
-                  <button className="outline small" onClick={(e) => { e.stopPropagation(); openDetail(p.id); }}>
-                    {t.details} ›</button>
-                  {section === "v2ray" && (
-                    <button className="outline small" disabled={testing || pinging}
-                      onClick={(e) => { e.stopPropagation(); runPing([p.id]); }}>
-                      {testing ? "…" : t.pingBtn}</button>
-                  )}
-                  {isSel && <span className="selected-mark">✓ {t.selected}</span>}
-                </div>
-              </div>
-            );
-          })}
+          {sectionProfiles.map((p) => (
+            <ConfigCard key={p.id} p={p}
+              isSel={p.id === data.selected[section]} builtin={isBuiltin(p)}
+              section={section} outcome={pingOutcomes[p.id]}
+              testing={pingTesting.has(p.id)} pinging={pinging}
+              countryCode={countries[p.id]?.code ?? countryCodeFromName(p.name)}
+              countryLabel={localizedCountry(countries[p.id], p.name)} t={t}
+              onSelect={cardOnSelect} onPin={cardOnPin} onDetails={cardOnDetails}
+              onPing={cardOnPing} onContext={cardOnContext} registerRef={registerRowRef} />
+          ))}
         </>)}
       </>
     );
@@ -1858,7 +2072,8 @@ export default function App() {
   function scannerView(kind: ScanKind) {
     return <Scanner key={kind} kind={kind} t={t}
       profile={data.profiles.find((p) => p.id === scannerId)}
-      connected={conn === "connected" || conn === "paused" || conn === "connecting"}
+      connected={conn === "connected" || conn === "paused" || conn === "connecting"
+        || conn === "checking" || conn === "scanning"}
       inTauri={inTauri} invoke={invoke} say={say} refresh={refresh} back={goBack} rtl={rtl} />;
   }
 
@@ -1875,17 +2090,35 @@ export default function App() {
     <Toggle label={key} on={data.settings[key]} onClick={() => updateSettings({ [key]: !data.settings[key] })} />
   );
 
+  /* Manual check shares the auto-check prompt dialog (no
+     window.confirm, no toast-only dead end). */
   async function checkUpdate() {
     if (!inTauri) { say(t.tauriOnly); return; }
     setBusy("check_update");
     try {
       const info = await invoke<UpdateInfo>("check_update");
-      if (info.available) {
-        say(`${t.updateAvailable}: v${info.version ?? ""}`, true);
-        if (info.url && window.confirm(`${t.updateAvailable} v${info.version ?? ""}\n${t.downloadBtn}?`))
-          await invoke("open_url", { url: info.url }).catch(() => undefined);
-      } else say(t.upToDate, true);
+      if (info.available) setUpdateInfo(info);
+      else say(t.upToDate, true);
     } catch { say(t.updateCheckFailed); } finally { setBusy(""); }
+  }
+
+  /* Download tap: backend opener only (never window.open) so
+     the arch installer asset starts downloading in the
+     browser. Any failure is an error toast and the prompt
+     stays open for retry — never silent. */
+  async function downloadUpdate() {
+    if (!updateInfo || updateOpening) return;
+    const url = updateInfo.assetUrl ?? updateInfo.downloadUrl ?? updateInfo.url;
+    if (!inTauri) { say(t.tauriOnly); return; }
+    if (!url) { say(t.updateOpenFailed); return; }
+    setUpdateOpening(true);
+    try {
+      await invoke("open_url", { url });
+      setUpdateInfo(null);
+      say(t.updateOpened, true);
+    } catch (e) {
+      say(`${t.updateOpenFailed}: ${String(e)}`);
+    } finally { setUpdateOpening(false); }
   }
 
   function generalView() {
@@ -2174,7 +2407,7 @@ export default function App() {
         </aside>
       </>)}
 
-      <main className={view === "home" ? "main home-main" : "main"}>
+      <main ref={mainRef} className={view === "home" ? "main home-main" : "main"}>
         {view === "log" && (
           <>
             {pageHead(t.logs)}
@@ -2234,6 +2467,26 @@ export default function App() {
 
       {notice && (
         <div className={noticeOk ? "notice toast ok" : "notice toast"} role="status" aria-live="polite">{notice}</div>
+      )}
+
+      {updateInfo && (
+        <div className="sheet-scrim update-scrim" role="dialog" aria-modal="true"
+          aria-label={t.updateAvailable}>
+          <div className="sheet dialog">
+            <h2>{t.updateAvailable}{updateInfo.version ? ` · v${updateInfo.version}` : ""}</h2>
+            <p className="hint">
+              {t.updatePrompt.replace("{version}", updateInfo.version ?? "")}
+            </p>
+            <div className="row-actions" style={{ justifyContent: "flex-end" }}>
+              <button className="outline" disabled={updateOpening}
+                onClick={() => setUpdateInfo(null)}>{t.later}</button>
+              <button className="primary" disabled={updateOpening}
+                onClick={() => { void downloadUpdate(); }}>
+                {updateOpening ? "…" : t.downloadBtn}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {menu && (

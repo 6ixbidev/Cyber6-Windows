@@ -1,16 +1,19 @@
 //! Smart Connect (Android `SmartConnect.kt` /
 //! `SmartConnectPolicy` parity, v1.9.0).
 //!
-//! When the hero SMART toggle is on and the user presses Connect,
-//! up to [`MAX_CANDIDATES`] profiles from the selected profile's
-//! group are ping-tested (selected always included, the rest
-//! prioritised by last stored ping), the lowest-ping responder
-//! becomes the new selection and is dialled, and a failed connect
+//! When the hero SMART toggle is on and the user presses Connect:
+//! if no profile in the selected profile's group has a stored
+//! ping, the whole group is ping-tested once first. Profiles are
+//! then ordered by ping and re-tested in batches of
+//! [`BATCH_SIZE`]; the lowest-ping responder in the first batch
+//! that answers becomes the new selection and is dialled. A batch
+//! with no responder moves to the next 20, and a failed connect
 //! falls back through at most [`MAX_ATTEMPTS`] ranked candidates.
-//! The test phase is capped by [`BUDGET_MS`] (accuracy first —
-//! candidates are never cut for speed inside that budget), nobody
-//! answering keeps the original selection, tapping during testing
-//! cancels, and a manual selection/connect bypasses Smart.
+//! Existing stored pings skip the initial full-group test. Nobody
+//! answering in any batch keeps the original selection, tapping
+//! during testing cancels, and a manual selection/connect
+//! bypasses Smart. A recovery Switch starts at the next stored
+//! ping rank after the current config and wraps around.
 //!
 //! The policy and session state machine are pure and unit-tested
 //! with fake ping/connect closures; the Tauri layer supplies the
@@ -19,13 +22,130 @@
 use crate::models::{Family, Profile};
 use crate::ping::PingOutcome;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub const MAX_CANDIDATES: usize = 20;
+pub const BATCH_SIZE: usize = 20;
+/// Back-compat name: one Smart batch is 20 candidates.
+pub const MAX_CANDIDATES: usize = BATCH_SIZE;
 pub const MAX_ATTEMPTS: usize = 3;
+/// Per-batch re-ping budget (accuracy first inside a batch).
 pub const BUDGET_MS: u64 = 15_000;
+
+/// Budget for a ping phase of `count` profiles: one
+/// [`BUDGET_MS`] window per 20 profiles, so an initial
+/// whole-group test is never cut short just for being large.
+pub fn budget_for(count: usize) -> Duration {
+    let windows = count.div_ceil(BATCH_SIZE).max(1) as u64;
+    Duration::from_millis(BUDGET_MS.saturating_mul(windows))
+}
+
+/// True when the group has no stored ping at all, so Smart
+/// must measure the whole group once before it can rank
+/// batches. Any stored ping means ranking already exists and
+/// the initial full test is skipped.
+pub fn needs_initial_full_test(group: &[Profile]) -> bool {
+    !group.is_empty() && group.iter().all(|p| p.ping_ms.is_none())
+}
+
+/// Identity of the actual config, ignoring display/selection
+/// metadata (name, ping, pin). Duplicate rows of one config
+/// must not consume batch slots or connect attempts. The key
+/// can contain the credential: memory only, never log it.
+fn duplicate_key(p: &Profile) -> String {
+    if let Some(raw) = p
+        .raw_link
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        return format!("raw\0{raw}");
+    }
+    let params = p
+        .params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\0");
+    format!(
+        "{:?}\0{}\0{}\0{}\0{}",
+        p.protocol,
+        p.server.to_ascii_lowercase(),
+        p.port,
+        p.credential.as_deref().unwrap_or_default(),
+        params
+    )
+}
+
+/// Drop duplicate configs (and duplicate ids), keeping the
+/// first occurrence in the given order.
+pub fn dedupe_profiles(profiles: &[Profile]) -> Vec<Profile> {
+    let mut ids = HashSet::new();
+    let mut keys = HashSet::new();
+    profiles
+        .iter()
+        .filter(|p| ids.insert(p.id.clone()) && keys.insert(duplicate_key(p)))
+        .cloned()
+        .collect()
+}
+
+/// Whole group ordered by ping (stored, or `fresh` outcomes
+/// when given), fastest first, no-ping last in stable list
+/// order, duplicates removed after sorting so the best-ranked
+/// copy of a config is the one kept.
+pub fn ping_ranked(
+    group: &[Profile],
+    fresh: Option<&HashMap<String, PingOutcome>>,
+) -> Vec<Profile> {
+    let mut indexed: Vec<(usize, Profile)> = group.iter().cloned().enumerate().collect();
+    indexed.sort_by_key(|(i, p)| {
+        let ms = match fresh {
+            Some(outcomes) => outcomes.get(&p.id).and_then(|o| o.delay_ms()),
+            None => p.ping_ms,
+        };
+        match ms {
+            Some(ms) => (0u8, ms, *i),
+            None => (1u8, u32::MAX, *i),
+        }
+    });
+    dedupe_profiles(&indexed.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+}
+
+/// Ranked profiles split into Smart batches of [`BATCH_SIZE`].
+pub fn batches(ranked: &[Profile]) -> Vec<Vec<Profile>> {
+    ranked.chunks(BATCH_SIZE).map(|c| c.to_vec()).collect()
+}
+
+/// Switch order: start at the next ping rank after `current_id`
+/// in the ping-ranked group, wrap to the top, and skip the
+/// current config and its duplicates. When the current config
+/// is not ranked (no stored ping / not in group), the order is
+/// simply best-first excluding it.
+pub fn next_rank_order(ranked: &[Profile], current_id: &str) -> Vec<Profile> {
+    let current_key = ranked
+        .iter()
+        .find(|p| p.id == current_id)
+        .map(duplicate_key);
+    let start = ranked
+        .iter()
+        .position(|p| p.id == current_id)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    ranked
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(ranked.len())
+        .filter(|p| p.id != current_id && current_key.as_deref() != Some(duplicate_key(p).as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Switch batches: [`next_rank_order`] split into 20s.
+pub fn switch_batches(ranked: &[Profile], current_id: &str) -> Vec<Vec<Profile>> {
+    batches(&next_rank_order(ranked, current_id))
+}
 
 /// Profiles in the selected profile's group: same family and same
 /// subscription (manual profiles form their own group), matching
@@ -36,21 +156,14 @@ pub fn group_of<'a>(selected: &Profile, all: &'a [Profile]) -> Vec<&'a Profile> 
         .collect()
 }
 
-/// Candidates: selected first, then stored-ping ascending,
-/// untested/failed (no stored ping) last — capped at
-/// [`MAX_CANDIDATES`]. Android distinguishes untested (-1) from
-/// failed (<-1); the Windows model stores only `Option<u32>`, so
-/// both share the tail, in stable list order.
-pub fn candidates(selected: &Profile, group: &[Profile]) -> Vec<Profile> {
-    let mut others: Vec<&Profile> = group.iter().filter(|p| p.id != selected.id).collect();
-    others.sort_by_key(|p| match p.ping_ms {
-        Some(ms) => (0u8, ms),
-        None => (1u8, u32::MAX),
-    });
-    let mut out = vec![selected.clone()];
-    out.extend(others.into_iter().cloned());
-    out.truncate(MAX_CANDIDATES);
-    out
+/// First Smart batch for `selected`'s group by stored ping.
+/// (The config list UI keeps the selected config first; Smart
+/// testing itself is purely ping-ranked batches.)
+pub fn candidates(_selected: &Profile, group: &[Profile]) -> Vec<Profile> {
+    ping_ranked(group, None)
+        .into_iter()
+        .take(BATCH_SIZE)
+        .collect()
 }
 
 /// Responders ranked by measured delay, fastest first. Ties keep
@@ -70,7 +183,12 @@ pub fn ranked(
         })
         .collect();
     responders.sort_by_key(|(i, _, ms)| (*ms, *i));
-    responders.into_iter().map(|(_, id, ms)| (id, ms)).collect()
+    let mut seen = HashSet::new();
+    responders
+        .into_iter()
+        .filter(|(_, id, _)| seen.insert(id.clone()))
+        .map(|(_, id, ms)| (id, ms))
+        .collect()
 }
 
 /// Connect attempts in order: the ranked responders (at most
@@ -80,8 +198,10 @@ pub fn attempt_plan(ranked: &[(String, u32)], selected_id: &str) -> Vec<String> 
     if ranked.is_empty() {
         return vec![selected_id.to_string()];
     }
+    let mut seen = HashSet::new();
     ranked
         .iter()
+        .filter(|(id, _)| seen.insert(id.clone()))
         .take(MAX_ATTEMPTS)
         .map(|(id, _)| id.clone())
         .collect()
@@ -214,11 +334,14 @@ pub struct SmartResult {
 }
 
 /// Orchestration over injected ping/connect closures (real ones
-/// in the Tauri layer, fakes in tests). `ping` receives the
-/// candidate list and the remaining budget and must honour both
-/// the budget and `cancel`; `connect` dials one profile and
-/// reports success/failure. The winner is reported in
-/// `connected_id` so the caller can persist it as the selection.
+/// in the Tauri layer, fakes in tests). `ping` receives one
+/// phase's profile list and its budget and must honour both the
+/// budget and `cancel`; it is called once for the initial
+/// whole-group test (only when no stored ping exists), then
+/// once per 20-profile batch until a batch answers. `connect`
+/// dials one profile and reports success/failure. The winner
+/// is reported in `connected_id` so the caller can persist it
+/// as the selection.
 pub fn run_smart<P, C>(
     selected: &Profile,
     group: &[Profile],
@@ -230,33 +353,50 @@ where
     P: FnMut(&[Profile], Duration, &AtomicBool) -> HashMap<String, PingOutcome>,
     C: FnMut(&str) -> Result<(), String>,
 {
-    let cands = candidates(selected, group);
-    let mut session = SmartSession::new(&selected.id);
+    let cancelled_result = |ranked_list: Vec<(String, u32)>| SmartResult {
+        connected_id: None,
+        ranked: ranked_list,
+        attempted: Vec::new(),
+        cancelled: true,
+        last_error: None,
+    };
     if cancel.load(Ordering::SeqCst) {
-        session.cancel();
-        return SmartResult {
-            connected_id: None,
-            ranked: Vec::new(),
-            attempted: Vec::new(),
-            cancelled: true,
-            last_error: None,
-        };
+        return cancelled_result(Vec::new());
     }
-    let outcomes = ping(&cands, Duration::from_millis(BUDGET_MS), cancel);
-    let ranked_list = ranked(&cands, &outcomes);
-    if cancel.load(Ordering::SeqCst) {
-        session.cancel();
-        return SmartResult {
-            connected_id: None,
-            ranked: ranked_list,
-            attempted: Vec::new(),
-            cancelled: true,
-            last_error: None,
-        };
+    // Phase 1 (only with no stored ping anywhere): measure the
+    // whole group once so batches can be ping-ranked.
+    let ranked_group = if needs_initial_full_test(group) {
+        let outcomes = ping(group, budget_for(group.len()), cancel);
+        if cancel.load(Ordering::SeqCst) {
+            return cancelled_result(Vec::new());
+        }
+        ping_ranked(group, Some(&outcomes))
+    } else {
+        ping_ranked(group, None)
+    };
+    // Phase 2: re-ping batches of 20 in ping order; the first
+    // batch with a responder decides, a silent batch moves on.
+    let mut session = SmartSession::new(&selected.id);
+    let mut ranked_list: Vec<(String, u32)> = Vec::new();
+    let mut next: Option<String> = None;
+    for batch in batches(&ranked_group) {
+        let outcomes = ping(&batch, budget_for(batch.len()), cancel);
+        if cancel.load(Ordering::SeqCst) {
+            session.cancel();
+            return cancelled_result(ranked(&batch, &outcomes));
+        }
+        ranked_list = ranked(&batch, &outcomes);
+        if !ranked_list.is_empty() {
+            next = session.on_outcomes(&batch, &outcomes);
+            break;
+        }
+    }
+    if next.is_none() && ranked_list.is_empty() {
+        // No batch answered: dial the original selection.
+        next = session.on_outcomes(&[], &HashMap::new());
     }
     let mut attempted = Vec::new();
     let mut last_error = None;
-    let mut next = session.on_outcomes(&cands, &outcomes);
     while let Some(id) = next {
         if cancel.load(Ordering::SeqCst) {
             session.cancel();
@@ -303,7 +443,7 @@ mod tests {
             protocol: Protocol::Vless,
             server: "srv.example.com".into(),
             port: 443,
-            credential: None,
+            credential: Some(id.into()),
             params: BTreeMap::new(),
             raw_link: None,
             subscription_id: sub.map(|s| s.to_string()),
@@ -311,6 +451,7 @@ mod tests {
             created_at: 0,
             tls_fragment: Default::default(),
             last_scan_at_ms: None,
+            pinned: false,
         }
     }
 
@@ -332,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_selected_first_stored_ping_priority_capped() {
+    fn candidates_first_batch_by_stored_ping_capped() {
         let selected = profile("sel", Some(900), Some("s1"));
         let mut group = vec![selected.clone()];
         for i in 0..30 {
@@ -341,8 +482,8 @@ mod tests {
         group.push(profile("untested", None, Some("s1")));
         let cands = candidates(&selected, &group);
         assert_eq!(cands.len(), MAX_CANDIDATES);
-        assert_eq!(cands[0].id, "sel");
-        assert_eq!(cands[1].id, "p0"); // lowest stored ping next
+        assert_eq!(cands[0].id, "p0"); // lowest stored ping first
+        assert_eq!(cands[1].id, "p1");
         assert!(cands.iter().all(|p| p.id != "untested")); // tail cut by cap
     }
 
@@ -487,5 +628,122 @@ mod tests {
         assert_eq!(session.on_connect_failed().as_deref(), Some("c"));
         assert_eq!(session.on_connect_failed(), None);
         assert_eq!(session.phase, SmartPhase::Exhausted);
+    }
+    #[test]
+    fn initial_full_test_only_when_no_stored_ping() {
+        assert!(needs_initial_full_test(&[profile("a", None, None)]));
+        assert!(!needs_initial_full_test(&[
+            profile("a", None, None),
+            profile("b", Some(10), None)
+        ]));
+        assert!(!needs_initial_full_test(&[]));
+        assert_eq!(budget_for(1), Duration::from_millis(BUDGET_MS));
+        assert_eq!(budget_for(41), Duration::from_millis(BUDGET_MS * 3));
+    }
+
+    #[test]
+    fn run_smart_initial_full_then_top20_repings_next_batch() {
+        // 45 configs, no stored ping: initial test ranks p44
+        // best .. p0 worst; top-20 batch all fail on re-ping,
+        // second batch answers and its fastest wins.
+        let selected = profile("p0", None, None);
+        let group: Vec<Profile> = (0..45)
+            .map(|i| profile(&format!("p{i}"), None, None))
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let result = run_smart(
+            &selected,
+            &group,
+            &cancel,
+            |profiles, _, _| {
+                calls.push(profiles.iter().map(|p| p.id.clone()).collect());
+                if calls.len() == 1 {
+                    // Initial: p44 fastest.
+                    profiles
+                        .iter()
+                        .map(|p| {
+                            let n: u32 = p.id[1..].parse().unwrap();
+                            (p.id.clone(), PingOutcome::Delay { ms: 1000 - n })
+                        })
+                        .collect()
+                } else if calls.len() == 2 {
+                    profiles
+                        .iter()
+                        .map(|p| (p.id.clone(), PingOutcome::Failed { reason: "x".into() }))
+                        .collect()
+                } else {
+                    profiles
+                        .iter()
+                        .map(|p| {
+                            let n: u32 = p.id[1..].parse().unwrap();
+                            (p.id.clone(), PingOutcome::Delay { ms: 500 - n })
+                        })
+                        .collect()
+                }
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].len(), 45); // whole group first
+        assert_eq!(calls[1][0], "p44"); // top 20 by initial ping
+        assert_eq!(calls[1].len(), 20);
+        assert_eq!(calls[2].len(), 20); // next batch
+        assert_eq!(result.connected_id.as_deref(), Some("p24"));
+    }
+
+    #[test]
+    fn run_smart_stored_pings_skip_initial_and_batch_by_rank() {
+        let selected = profile("sel", Some(900), None);
+        let mut group = vec![selected.clone()];
+        for i in 0..25 {
+            group.push(profile(&format!("p{i}"), Some(100 + i), None));
+        }
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = run_smart(
+            &selected,
+            &group,
+            &cancel,
+            |profiles, _, _| {
+                calls += 1;
+                assert_eq!(profiles.len(), 20);
+                assert_eq!(profiles[0].id, "p0");
+                outcomes(&[("p0", Some(50)), ("p1", Some(60))])
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(calls, 1); // no initial full test
+        assert_eq!(result.connected_id.as_deref(), Some("p0"));
+    }
+
+    #[test]
+    fn switch_next_rank_wraps_and_skips_duplicates() {
+        let mut dup = profile("dup", Some(150), None);
+        dup.credential = Some("b".into());
+        dup.server = "srv.example.com".into();
+        let group = vec![
+            profile("a", Some(100), None),
+            profile("b", Some(200), None),
+            dup,
+            profile("c", Some(300), None),
+        ];
+        let ranked_group = ping_ranked(&group, None);
+        // dup is the same config as b (kept, better ping); b dropped.
+        let ids: Vec<&str> = ranked_group.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "dup", "c"]);
+        // Switch from c wraps to a, then dup; never c itself.
+        let order: Vec<String> = next_rank_order(&ranked_group, "c")
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(order, vec!["a", "dup"]);
+        // Switch from a goes to next rank, not back to best.
+        let order: Vec<String> = next_rank_order(&ranked_group, "a")
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(order, vec!["dup", "c"]);
+        assert_eq!(switch_batches(&ranked_group, "a").len(), 1);
     }
 }

@@ -982,6 +982,7 @@ pub fn build_masque_profile(
         created_at: created_at_ms,
         tls_fragment: Default::default(),
         last_scan_at_ms: None,
+        pinned: false,
     })
 }
 

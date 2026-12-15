@@ -392,7 +392,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(APP_BINARY_NAMES, ["Cyber6.exe", "Cyber6.exe --helper-service"]);
+        assert_eq!(
+            APP_BINARY_NAMES,
+            ["Cyber6.exe", "Cyber6.exe --helper-service"]
+        );
         assert_eq!(CORE_BINARY_NAMES.len(), 4);
     }
 }

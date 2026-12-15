@@ -98,7 +98,37 @@ export function parseNameFlags(name: string): NamePart[] {
   return parts.length ? parts : [{ kind: "text", text: name }];
 }
 
-export interface SortableProfile extends RowProfile { name: string }
+export interface SortableProfile extends RowProfile { name: string; pinned?: boolean }
+
+/** Ordering rule for EVERY sort (default / name / ping, incl.
+ *  live ping re-sorts): selected first, then pinned, then the
+ *  rest — each group keeping the order the active sort gave it. */
+export function orderSelectedPinned<T extends SortableProfile>(
+  profiles: T[], selectedId: string | null | undefined,
+): T[] {
+  const sel = profiles.find((p) => p.id === selectedId);
+  const rest = profiles.filter((p) => p.id !== selectedId);
+  const pinned = rest.filter((p) => p.pinned);
+  const others = rest.filter((p) => !p.pinned);
+  return [...(sel ? [sel] : []), ...pinned, ...others];
+}
+
+/** Long IPv6 for the COUNTRY card: >18 chars shorten with a
+ *  middle «…» to ≤18 chars so the IP Point line under it always
+ *  shows (full address stays in the tooltip). */
+export function shortenIp(ip: string): string {
+  if (!ip.includes(":") || ip.length <= 18) return ip;
+  return `${ip.slice(0, 8)}…${ip.slice(-9)}`;
+}
+
+/** IP Point colour band: 80+ green, 55–79 yellow, 35–54
+ *  orange, <35 red. */
+export function ipPointBand(n: number): "green" | "yellow" | "orange" | "red" {
+  if (n >= 80) return "green";
+  if (n >= 55) return "yellow";
+  if (n >= 35) return "orange";
+  return "red";
+}
 
 /** Android live ping sort (user rule 2026-12-09): measured
  *  configs first by ascending ping, untested (incl. currently
@@ -127,8 +157,9 @@ export function sortByPingLive<T extends SortableProfile>(
     rank(a) - rank(b)
     || (rank(a) === 0 ? ms(a) - ms(b) || a.name.localeCompare(b.name)
       : a.name.localeCompare(b.name)));
-  const sel = sorted.find((p) => p.id === selectedId);
-  return sel ? [sel, ...sorted.filter((p) => p.id !== sel.id)] : sorted;
+  // Selected first, then pinned (by ping among themselves),
+  // then the rest — same rule as every other sort.
+  return orderSelectedPinned(sorted, selectedId);
 }
 
 /** Android re-sort cadence during a ping test: re-sort after

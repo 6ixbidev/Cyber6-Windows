@@ -9,6 +9,7 @@ pub mod export;
 pub mod generate;
 pub mod geo;
 pub mod health;
+pub mod ipclean;
 pub mod iran_data;
 pub mod models;
 pub mod netwatch;

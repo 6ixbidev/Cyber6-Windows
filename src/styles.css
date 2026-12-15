@@ -9,6 +9,7 @@
   --text: #ffffff; --secondary: #9aa7b4; --muted: #5c6b7a;
   --warning: #ffb74d; --on-neon: #02141c; --good: #69f0ae;
   --ping-yellow: #ffd60a; --ping-orange: #ff7a1a; --idle-dot: #5c6b7a;
+  --scan-orange: #ff7a1a; --check-yellow: #ffd60a;
   --shadow: none;
 }
 html[data-theme="light"] {
@@ -19,6 +20,7 @@ html[data-theme="light"] {
   --text: #102a43; --secondary: #486581; --muted: #627d98;
   --warning: #c77400; --on-neon: #ffffff; --good: #14804a;
   --ping-yellow: #b58900; --ping-orange: #e85d04; --idle-dot: #9fb3c8;
+  --scan-orange: #e85d04; --check-yellow: #b58900;
   --shadow: 0 3px 10px rgba(16,42,67,.12);
 }
 * { box-sizing: border-box; }
@@ -152,8 +154,9 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--neon); outl
 @keyframes ring-pulse {
   from { transform: scale(.98); opacity: .28; }
   to { transform: scale(1.10); opacity: 0; } }
-/* Click target = the disc (r74/248 => inset 20.2%). */
-.ring-btn { position: absolute; inset: 20.2%; border-radius: 50%; border: none; background: transparent; }
+/* Click target = the whole ring: a tap anywhere on it while
+   Connecting/Scanning must cancel, not only on the inner disc. */
+.ring-btn { position: absolute; inset: 0; border-radius: 50%; border: none; background: transparent; cursor: pointer; }
 .ring-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Hero entrance (Android page/row entrance: alpha + 14dp rise,
    240 ms decelerate, 35 ms stagger step). Transform/opacity only;
@@ -199,6 +202,29 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--neon); outl
   transition: color .45s cubic-bezier(.42,0,.58,1); }
 .status.connected { color: var(--green); } .status.failed { color: var(--red); }
 .status.connecting, .status.paused { color: var(--neon); }
+.status.scanning { color: var(--scan-orange); }
+.status.checking { color: var(--check-yellow); }
+/* Scan label directly under the connect button. */
+.scan-label { font-size: clamp(13px, 2.6vh, 28px); font-weight: 700;
+  line-height: 1.25; text-align: center; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: color .45s cubic-bezier(.42,0,.58,1); }
+/* Scanning (orange) / Checking (yellow): the WHOLE hero takes
+   the state colour — info + stat cards (border, icons, labels,
+   values), selected line and dividers, not just the ring.
+   The IP Point number keeps its own band colour (inline). */
+.hero-state .info-card { border-color: var(--state-accent); }
+.hero-state .info-col + .info-col::before { background: var(--state-accent); opacity: .55; }
+.hero-state .info-icon, .hero-state .info-card label,
+.hero-state .info-card strong, .hero-state .info-sub,
+.hero-state .selected-line .sel-label, .hero-state .selected-line .sel-sep,
+.hero-state .selected-line .sel-chevron {
+  color: var(--state-accent) !important; }
+.hero-state .stat-card { border-color: var(--state-accent); }
+.hero-state .stat-card .disc { border-color: var(--state-accent);
+  color: var(--state-accent); background: transparent; }
+.hero-state .stat-card label, .hero-state .stat-card .speed,
+.hero-state .stat-card strong { color: var(--state-accent); }
 .session { font-size: clamp(17px, 3.6vh, 40px); font-weight: 700;
   transition: color .45s cubic-bezier(.42,0,.58,1); }
 .status-sub { color: var(--secondary); font-size: clamp(12.5px, 2.4vh, 26px);
@@ -229,6 +255,12 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--neon); outl
   transition: color .45s cubic-bezier(.42,0,.58,1); }
 .selected-line .sel-chevron { color: var(--muted); font-size: 1.25em; }
 .conn-controls { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; justify-content: center; }
+/* Health-verdict Retry (Android retryBtn: bold yellow text
+   button under the status sub-line). */
+.retry-btn { background: transparent; border: none; cursor: pointer;
+  color: var(--check-yellow); font: inherit; font-weight: 700;
+  font-size: clamp(13px, 2.6vh, 26px); padding: 6px 18px; }
+.retry-btn:hover { text-decoration: underline; }
 
 .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(10px, 1.4vw, 22px); width: 100%; }
 .stat-card { display: flex; align-items: center; gap: clamp(10px, 1.4vw, 24px);
@@ -281,11 +313,14 @@ button.info-toggle:focus-visible { box-shadow: inset 0 0 0 2px var(--neon); }
 .flag-icon { flex: 0 0 auto; display: inline-block; width: 1.28em; height: .96em;
   border-radius: .12em; vertical-align: -.12em; margin-inline: .06em;
   background-repeat: no-repeat; box-shadow: 0 0 0 1px rgba(127,127,127,.25); }
-/* IPv6 under COUNTRY: smaller, wraps cleanly at colons (<wbr> in
-   App.tsx), full address always readable — never ellipsis-cut. */
-.info-sub.ip-v6 { font-size: clamp(10.5px, 1.85vh, 20px); white-space: normal;
-  overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
-  line-height: 1.35; max-width: 100%; }
+/* IPv6 under COUNTRY: long addresses arrive pre-shortened
+   (middle «…», ≤18 chars, full address in the tooltip) on ONE
+   line, so the IP Point line under it always shows. */
+.info-sub.ip-v6 { font-size: clamp(10.5px, 1.85vh, 20px); white-space: nowrap;
+  overflow: hidden; text-overflow: clip; line-height: 1.35; max-width: 100%; }
+/* «IP Point: N» under the IP; the number carries its band
+   colour inline, the label stays secondary. */
+.info-sub.ip-point { font-weight: 700; white-space: nowrap; }
 @keyframes ping-pulse { 0% { opacity: 1; } 40% { opacity: .3; } 100% { opacity: 1; } }
 .pulse-once { animation: ping-pulse .32s ease; }
 
@@ -340,8 +375,23 @@ button.info-toggle:focus-visible { box-shadow: inset 0 0 0 2px var(--neon); }
 .outline { padding: 10px 20px; border-radius: 14px; border: 1px solid var(--neon); background: var(--card); color: var(--neon); font-weight: 700; }
 .danger { padding: 11px 24px; border-radius: 14px; border: 1px solid var(--red); background: var(--card); color: var(--red); font-weight: 700; }
 .ghost { background: transparent; border: none; color: var(--secondary); padding: 6px 8px; }
-.config { display: flex; align-items: center; gap: 12px; cursor: pointer; width: 100%; text-align: start; padding: 12px 14px; margin-bottom: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow); }
-.config.selected { border: 2px solid var(--neon); background: var(--neon-tint); padding: 11px 13px; }
+/* Right column (physical) is reserved for the pin button, so
+   its touch area never overlaps Details/Ping or the name. */
+.config { position: relative; display: flex; align-items: center; gap: 12px; cursor: pointer; width: 100%; text-align: start; padding: 12px 48px 12px 14px; margin-bottom: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow); }
+.config.selected { border: 2px solid var(--neon); background: var(--neon-tint); padding: 11px 47px 11px 13px; }
+/* Pinned: brighter border + neon glow. */
+.config.pinned { border-color: var(--neon-soft);
+  box-shadow: 0 0 0 1px var(--neon), 0 0 16px var(--neon-glow); }
+.config.selected.pinned { box-shadow: 0 0 0 1px var(--neon-soft), 0 0 22px var(--neon-glow); }
+/* Small pushpin, physical top-right of the card. */
+.pin-btn { position: absolute; top: 6px; right: 7px; z-index: 1;
+  width: 32px; height: 32px; display: grid; place-items: center;
+  border: none; border-radius: 9px; background: transparent;
+  color: var(--muted); opacity: .65; padding: 0; }
+.pin-btn:hover { background: var(--card-pressed); opacity: 1; }
+.pin-btn:focus-visible { outline: 2px solid var(--neon); outline-offset: 1px; opacity: 1; }
+.pin-btn.pinned { color: var(--neon); opacity: 1;
+  filter: drop-shadow(0 0 5px var(--neon-glow)); }
 .proto-icon { width: 44px; height: 44px; flex: 0 0 44px; border-radius: 12px; display: grid; place-items: center; font-weight: 800; font-size: 14px; border: 1px solid; }
 .config-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .config-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -359,6 +409,8 @@ button.info-toggle:focus-visible { box-shadow: inset 0 0 0 2px var(--neon); }
 
 /* sheets / modals */
 .sheet-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 60; display: grid; place-items: end center; }
+/* Update prompt: above splash + toasts, stays until chosen. */
+.sheet-scrim.update-scrim { z-index: 110; }
 .sheet { width: min(560px, 100vw); max-height: 88vh; overflow-y: auto; background: var(--card); border: 1px solid var(--border); border-radius: 22px 22px 0 0; padding: 20px; }
 .sheet h2 { margin: 0 0 14px; font-size: 19px; }
 .sheet-handle { width: 38px; height: 4px; border-radius: 999px; background: var(--border); margin: 0 auto 12px; }
@@ -378,7 +430,11 @@ button.info-toggle:focus-visible { box-shadow: inset 0 0 0 2px var(--neon); }
 .row-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 
 /* settings / detail */
-.page-head { display: flex; align-items: center; gap: 12px; margin: 8px 0 16px; }
+/* Sticky: back-to-home stays visible while the config list
+   (or any sub-screen) scrolls under it — no scroll-up needed. */
+.page-head { display: flex; align-items: center; gap: 12px; margin: 0 0 16px;
+  position: sticky; top: -6px; z-index: 20; padding: 14px 0 8px;
+  background: var(--bg); border-bottom: 1px solid var(--border); }
 .page-head h2 { margin: 0; font-size: 21px; flex: 1; }
 .section-label { color: var(--muted); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; font-weight: 700; margin: 20px 2px 8px; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 6px 16px; box-shadow: var(--shadow); }

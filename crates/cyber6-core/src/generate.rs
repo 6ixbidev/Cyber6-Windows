@@ -2232,6 +2232,61 @@ pub fn generate_usque(profile: &Profile) -> Result<Value, String> {
     Ok(Value::Object(config))
 }
 
+/// CLI arguments for `usque -c <config> nativetun ...`.
+///
+/// The pinned usque binary does NOT read the `transport`,
+/// `sni`, `endpoint_port` or `endpoint_h2_port` fields of the
+/// config document (those are Cyber6 extensions it silently
+/// ignores): transport, SNI and connect port are CLI flags
+/// only (`--http2`, `--sni-address`, `--connect-port`,
+/// default 443). Spawning bare `nativetun` therefore always
+/// dialled H3/443 with the default SNI — a scanned endpoint
+/// that answered QUIC only on e.g. 8443/500 (the whole point
+/// of scanning alternate ports where UDP/443 is filtered)
+/// was then dialled on 443, never established, and connect
+/// failed tunnel validation. The helper must pass these.
+pub fn usque_nativetun_args(config_json: &str) -> Vec<String> {
+    let config: Value = serde_json::from_str(config_json).unwrap_or(Value::Null);
+    let get_str = |key: &str| {
+        config
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let is_h2 = get_str("transport").is_some_and(|t| t.eq_ignore_ascii_case("h2"));
+    let port = config
+        .get(if is_h2 {
+            "endpoint_h2_port"
+        } else {
+            "endpoint_port"
+        })
+        .and_then(Value::as_u64)
+        .filter(|p| (1..=65535).contains(p))
+        .unwrap_or(443);
+    // SNI travels as one argv entry (no shell), but still
+    // only accept a plain hostname shape.
+    let sni = get_str("sni")
+        .filter(|s| {
+            s.len() <= 253
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        })
+        .unwrap_or_else(|| DEFAULT_MASQUE_SNI.to_string());
+    let mut args = vec![
+        "nativetun".to_string(),
+        "--connect-port".to_string(),
+        port.to_string(),
+        "--sni-address".to_string(),
+        sni,
+    ];
+    if is_h2 {
+        args.push("--http2".to_string());
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2264,6 +2319,7 @@ mod tests {
             created_at: 0,
             tls_fragment: Default::default(),
             last_scan_at_ms: None,
+            pinned: false,
         }
     }
 
@@ -2963,6 +3019,46 @@ mod tests {
         assert_eq!(cfg["transport"], "h2");
         assert_eq!(cfg["endpoint_h2_port"], 8443);
         assert_eq!(cfg["sni"], "example.com");
+    }
+
+    #[test]
+    fn usque_nativetun_args_carry_port_sni_transport() {
+        // Scanned H3 endpoint on an alternate port: the port
+        // and SNI must reach usque as CLI flags (it ignores
+        // the config fields), or it dials 443 and never
+        // establishes where UDP/443 is filtered.
+        let h3 = usque_nativetun_args(
+            &json!({"transport": "h3", "endpoint_port": 8443, "sni": "example.com"}).to_string(),
+        );
+        assert_eq!(
+            h3,
+            vec![
+                "nativetun",
+                "--connect-port",
+                "8443",
+                "--sni-address",
+                "example.com"
+            ]
+        );
+        let h2 = usque_nativetun_args(
+            &json!({"transport": "h2", "endpoint_h2_port": 500, "endpoint_port": 8443}).to_string(),
+        );
+        assert_eq!(
+            h2,
+            vec![
+                "nativetun",
+                "--connect-port",
+                "500",
+                "--sni-address",
+                DEFAULT_MASQUE_SNI,
+                "--http2"
+            ]
+        );
+        // Defaults / malformed config: 443 + default SNI, H3.
+        let bare = usque_nativetun_args("{}");
+        assert_eq!(bare[2], "443");
+        assert_eq!(bare[4], DEFAULT_MASQUE_SNI);
+        assert_eq!(bare.len(), 5);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //!   profiles stay (never wipe a subscription on garbage).
 //! - Per-profile local settings survive a refresh when the
 //!   exact same config (same `raw_link`) comes back: TLS
-//!   fragmentation, ping and creation time (Android preserves
+//!   fragmentation, pin, ping and creation time (Android preserves
 //!   engine override + TLS fragmentation; engine is fixed by
 //!   protocol on Windows).
 //! - Selection is preserved by `raw_link` identity: if the
@@ -90,6 +90,9 @@ pub fn apply_subscription_body(
             .and_then(|raw| local_by_raw.get(raw))
         {
             profile.tls_fragment = local.tls_fragment;
+            // Android v3.0.8: a user pin survives a subscription
+            // refresh of the exact same config (builtin included).
+            profile.pinned = local.pinned;
             profile.ping_ms = local.ping_ms;
             profile.created_at = local.created_at;
             profile.last_scan_at_ms = local.last_scan_at_ms;
@@ -325,6 +328,7 @@ mod tests {
         let mut profiles = first.profiles.clone();
         let b = profiles.iter_mut().find(|p| p.name == "B").unwrap();
         b.tls_fragment = TlsFragmentMode::Strong;
+        b.pinned = true;
         b.ping_ms = Some(123);
         let b_id = b.id.clone();
         let selected = SelectedProfiles {
@@ -346,6 +350,7 @@ mod tests {
         assert_eq!(second.selected.v2ray.as_deref(), Some(b_id.as_str()));
         let b2 = second.profiles.iter().find(|p| p.name == "B").unwrap();
         assert_eq!(b2.tls_fragment, TlsFragmentMode::Strong);
+        assert!(b2.pinned, "pin must survive subscription update");
         assert_eq!(b2.ping_ms, Some(123));
         assert_eq!(second.subscription.last_updated_at, Some(2_000));
     }
@@ -436,6 +441,7 @@ mod tests {
             created_at: 0,
             tls_fragment: TlsFragmentMode::Off,
             last_scan_at_ms: None,
+            pinned: false,
         };
         wg_broken.params.insert("privatekey".into(), "PRIV".into());
         let profiles = vec![good.clone(), no_credential, garbage_raw, wg_broken];

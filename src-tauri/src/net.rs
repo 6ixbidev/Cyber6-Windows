@@ -62,7 +62,21 @@ fn curl_path() -> String {
 /// exists the URL config is written to a temp file with 0600-ish
 /// handling and deleted right after.
 pub fn https(req: &HttpRequest) -> Result<(u16, String), String> {
-    let timeout_secs = req.timeout.as_secs().max(1).to_string();
+    https_inner(req, false).map(|(status, body, _)| (status, body))
+}
+
+/// Like [`https`], but also returns curl's effective URL
+/// after redirects (update-check `releases/latest` tag
+/// discovery without the rate-limited GitHub API).
+pub fn https_final_url(req: &HttpRequest) -> Result<(u16, String, String), String> {
+    https_inner(req, true)
+}
+
+fn https_inner(req: &HttpRequest, want_final_url: bool) -> Result<(u16, String, String), String> {
+    // Fractional seconds: as_secs() truncated 2.5 s probes
+    // to 2 s. curl accepts decimal --max-time/--connect-timeout.
+    let timeout_secs = format!("{:.3}", req.timeout.as_secs_f64().max(0.1));
+    let connect_secs = format!("{:.3}", req.timeout.as_secs_f64().clamp(0.1, 15.0));
     let mut cmd = Command::new(curl_path());
     cyber6_core::process::hide_console(&mut cmd);
     cmd.args([
@@ -70,11 +84,15 @@ pub fn https(req: &HttpRequest) -> Result<(u16, String), String> {
         "--max-time",
         &timeout_secs,
         "--connect-timeout",
-        "15",
+        &connect_secs,
         "-X",
         &req.method,
         "-w",
-        "\n%{http_code}",
+        if want_final_url {
+            "\n%{http_code}\n%{url_effective}"
+        } else {
+            "\n%{http_code}"
+        },
     ]);
     if req.ipv4_only {
         cmd.arg("-4");
@@ -124,16 +142,34 @@ pub fn https(req: &HttpRequest) -> Result<(u16, String), String> {
         return Err("response too large".to_string());
     }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let (body, code) = match text.rsplit_once('\n') {
-        Some((body, code)) => (body.to_string(), code.trim().parse::<u16>().unwrap_or(0)),
-        None => (text, 0),
+    let (body, code, final_url) = if want_final_url {
+        match text.rsplit_once('\n') {
+            Some((rest, final_url)) => match rest.rsplit_once('\n') {
+                Some((body, code)) => (
+                    body.to_string(),
+                    code.trim().parse::<u16>().unwrap_or(0),
+                    final_url.trim().to_string(),
+                ),
+                None => (rest.to_string(), 0, final_url.trim().to_string()),
+            },
+            None => (text, 0, String::new()),
+        }
+    } else {
+        match text.rsplit_once('\n') {
+            Some((body, code)) => (
+                body.to_string(),
+                code.trim().parse::<u16>().unwrap_or(0),
+                String::new(),
+            ),
+            None => (text, 0, String::new()),
+        }
     };
     if !out.status.success() && code == 0 {
         let err = String::from_utf8_lossy(&out.stderr);
         // curl errors do not echo the URL with -sS config input.
         return Err(format!("network error: {}", err.trim()));
     }
-    Ok((code, body))
+    Ok((code, body, final_url))
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<(u16, String), String> {

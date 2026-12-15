@@ -99,6 +99,7 @@ fn base_profile(
         created_at: 0,
         tls_fragment: Default::default(),
         last_scan_at_ms: None,
+        pinned: false,
     }
 }
 

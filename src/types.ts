@@ -6,7 +6,8 @@ export type Language = "fa" | "en";
 /** Android drawer theme segment: Light / Dark / System. */
 export type Theme = "dark" | "light" | "system";
 export type ConnState =
-  | "disconnected" | "connecting" | "connected" | "failed" | "paused";
+  | "disconnected" | "connecting" | "connected" | "failed" | "paused"
+  | "checking" | "scanning";
 
 export interface Profile {
   id: string;
@@ -20,6 +21,9 @@ export interface Profile {
   rawLink?: string;
   subscriptionId?: string;
   pingMs?: number;
+  /** Pinned configs sort right after the selected one (backend
+   *  `toggle_pin`); absent = not pinned. */
+  pinned?: boolean;
   createdAt: number;
   tlsFragment?: "off" | "mild" | "strong";
   lastScanAtMs?: number;
@@ -42,6 +46,8 @@ export interface RoutingRule {
 }
 
 export type PerProcessMode = "all" | "only" | "except";
+/** Config-list sort mode, persisted in Settings. */
+export type ConfigSortMode = "default" | "ping" | "name";
 
 export interface Settings {
   language: Language;
@@ -63,6 +69,8 @@ export interface Settings {
   tunnelProcesses: string[];
   /** Per-process tunnel mode (Windows per-app equivalent). */
   perProcessMode?: PerProcessMode;
+  /** Config-list sort mode; restored on launch. */
+  configSortMode?: ConfigSortMode;
 }
 
 /** One app returned by the native File Explorer picker
@@ -105,6 +113,7 @@ export const defaultSettings: Settings = {
   routingRules: [],
   tunnelProcesses: [],
   perProcessMode: "all",
+  configSortMode: "default",
 };
 
 export const defaultData: AppData = {
@@ -173,6 +182,9 @@ export interface NetworkInfo {
   ip6?: string | null;
   ipv6?: string | null;
   operator?: string | null;
+  /** IP cleanliness score 0–100 shown as «IP Point: N» under the
+   *  IP; null/absent = unknown (dash), never a guessed score. */
+  ipPoint?: number | null;
 }
 
 export interface ConnStatus {
@@ -185,6 +197,21 @@ export interface ConnStatus {
    *  the UI timer syncs from this instead of counting on its own. */
   sessionElapsedSecs: number;
   proxyMode?: boolean;
+  /** While state === "scanning": what is being scanned, shown
+   *  under the connect button (e.g. «Scanning Endpoints»). */
+  scanLabel?: string;
+  /** Named health reason while Checking/Failed on a health
+   *  verdict (Android healthFailReason); null otherwise. */
+  failReason?: "noInternet" | "configDead" | null;
+  /** Seconds until the auto-retry re-check; null = manual
+   *  Retry only / no verdict. */
+  retryInSecs?: number | null;
+  /** Tunnel still up behind a red Failed verdict (hero
+   *  button = Disconnect, cards stay live). */
+  failTunnelUp?: boolean;
+  /** Smart ping-testing phase (hero title); false while
+   *  dialling the ranked candidate. */
+  smartTesting?: boolean;
   killSwitchEngaged?: boolean;
   killSwitchPending?: boolean;
   systemProxyApplied?: boolean;
@@ -193,7 +220,13 @@ export interface ConnStatus {
 export interface UpdateInfo {
   available: boolean;
   version?: string;
+  /** Download URL for this machine's arch installer asset
+   *  (backend picks the arch); opened via `open_url`. */
   url?: string;
+  /** Optional explicit arch-asset fields; preferred over `url`
+   *  when the backend provides them. */
+  assetUrl?: string;
+  downloadUrl?: string;
 }
 
 /** One `usage_stats` row: a single day for a single protocol

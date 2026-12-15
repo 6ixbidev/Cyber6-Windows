@@ -1409,9 +1409,44 @@ pub fn scan_sni_progress<P: Probe>(
     out
 }
 
+/// Scanner-bearing profiles: the only ones AUTO-SCAN touches
+/// (Android `isScannerProfile`: WARP or MASQUE). Windows has
+/// no badge field, so a WARP profile is recognised by its
+/// fetched name, the canonical Cloudflare endpoint, a
+/// `reserved` peer param (WARP client_id bytes), or a server
+/// already inside the built-in WARP ranges (a previously
+/// scanned winner). Generic WireGuard/AmneziaWG is never
+/// auto-scanned — it has no scan ranges.
+pub fn is_scanner_profile(profile: &Profile) -> bool {
+    match profile.family {
+        Family::Masque => true,
+        Family::WireGuard => {
+            profile.name.starts_with("WARP · auto")
+                || profile
+                    .server
+                    .eq_ignore_ascii_case("engage.cloudflareclient.com")
+                || profile.params.contains_key("reserved")
+                || WARP_RANGES.iter().any(|range| {
+                    candidate_in_range(
+                        &ScanCandidate {
+                            ip: profile.server.clone(),
+                            port: profile.port,
+                        },
+                        range,
+                    )
+                })
+        }
+        Family::V2ray => false,
+    }
+}
+
 /// Apply a winning candidate (and optional SNI) to a profile.
-/// WireGuard: server/port. MASQUE: the active-transport endpoint
-/// params + `sni` param that `generate_usque` reads.
+/// WireGuard: server/port plus the `Endpoint =` line of the
+/// stored conf (Android `applyAutoEndpoint` rewrites raw too,
+/// so export/subscription identity never points at the dead
+/// endpoint). MASQUE: the active-transport endpoint params +
+/// `sni` param that `generate_usque` reads, mirrored into
+/// the registration JSON raw.
 pub fn apply_winner(profile: &Profile, candidate: &ScanCandidate, sni: Option<&str>) -> Profile {
     let mut out = profile.clone();
     match profile.protocol {
@@ -1437,10 +1472,42 @@ pub fn apply_winner(profile: &Profile, candidate: &ScanCandidate, sni: Option<&s
             }
             out.server = candidate.ip.clone();
             out.port = candidate.port;
+            if let Some(raw) = out.raw_link.clone() {
+                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(sni) = sni {
+                        value["sni"] = serde_json::json!(sni);
+                    }
+                    out.raw_link = Some(value.to_string());
+                }
+            }
         }
         _ => {
             out.server = candidate.ip.clone();
             out.port = candidate.port;
+            if let Some(raw) = out.raw_link.clone() {
+                let endpoint = format!("{}:{}", candidate.ip, candidate.port);
+                let mut replaced = false;
+                let lines: Vec<String> = raw
+                    .lines()
+                    .map(|line| {
+                        let trimmed = line.trim_start();
+                        if !replaced
+                            && trimmed
+                                .split('=')
+                                .next()
+                                .is_some_and(|k| k.trim().eq_ignore_ascii_case("endpoint"))
+                        {
+                            replaced = true;
+                            format!("Endpoint = {endpoint}")
+                        } else {
+                            line.to_string()
+                        }
+                    })
+                    .collect();
+                if replaced {
+                    out.raw_link = Some(lines.join("\n"));
+                }
+            }
         }
     }
     out
@@ -1467,6 +1534,7 @@ mod tests {
             created_at: 0,
             tls_fragment: Default::default(),
             last_scan_at_ms: None,
+            pinned: false,
         }
     }
 
@@ -1703,6 +1771,39 @@ mod tests {
         );
         assert_eq!(sni_seen.lock().unwrap().len(), 2);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn scanner_profile_and_winner_raw_rewrite() {
+        // WARP by canonical endpoint; generic WG is not scanned.
+        assert!(is_scanner_profile(&wg_profile()));
+        let mut generic = wg_profile();
+        generic.name = "Home WG".into();
+        generic.server = "vpn.example.com".into();
+        assert!(!is_scanner_profile(&generic));
+        generic.params.insert("reserved".into(), "0, 1, 2".into());
+        assert!(is_scanner_profile(&generic));
+        // Winner rewrites the stored conf Endpoint line.
+        let mut wg = wg_profile();
+        wg.raw_link = Some(
+            "[Interface]\nPrivateKey = K\n[Peer]\nEndpoint = engage.cloudflareclient.com:2408\n"
+                .into(),
+        );
+        let out = apply_winner(
+            &wg,
+            &ScanCandidate {
+                ip: "8.35.211.9".into(),
+                port: 500,
+            },
+            None,
+        );
+        assert_eq!(out.server, "8.35.211.9");
+        assert!(out
+            .raw_link
+            .as_deref()
+            .unwrap()
+            .contains("Endpoint = 8.35.211.9:500"));
+        assert!(is_scanner_profile(&out));
     }
 
     #[test]

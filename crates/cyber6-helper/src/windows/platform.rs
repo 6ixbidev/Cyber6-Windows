@@ -85,12 +85,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid,
-    ConvertInterfaceLuidToGuid, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
-    DeleteIpForwardEntry2, FreeMibTable, GetIfEntry2, GetIpForwardTable2, InitializeIpForwardEntry,
-    SetInterfaceDnsSettings, SetIpForwardEntry2, DNS_INTERFACE_SETTINGS,
-    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER, IP_ADDRESS_PREFIX,
-    MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid,
+    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
+    GetIfEntry2, GetIpForwardTable2, InitializeIpForwardEntry, SetInterfaceDnsSettings,
+    SetIpForwardEntry2, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
+    DNS_SETTING_NAMESERVER, IP_ADDRESS_PREFIX, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+    MIB_IPFORWARD_TABLE2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
@@ -735,8 +735,7 @@ impl PlatformOps for WindowsPlatform {
         let config_json = if !proxy_mode && engine != Engine::Usque {
             let physical = self.physical.ok_or_else(|| {
                 HelperError::Platform(
-                    "physical interface unknown at core spawn; cannot bind core outbounds"
-                        .into(),
+                    "physical interface unknown at core spawn; cannot bind core outbounds".into(),
                 )
             })?;
             let alias = super::cleanup::enumerate_adapters()
@@ -770,8 +769,17 @@ impl PlatformOps for WindowsPlatform {
             Engine::Xray | Engine::SingBox => {
                 vec!["run".to_string(), "-c".to_string(), config_arg]
             }
-            // usque: global -c config, then nativetun subcommand.
-            Engine::Usque => vec!["-c".to_string(), config_arg, "nativetun".to_string()],
+            // usque: global -c config, then nativetun with the
+            // connect port / SNI / transport as CLI flags —
+            // usque ignores those config fields, so a bare
+            // `nativetun` always dialled H3/443/default-SNI and
+            // a scanned alternate-port endpoint never
+            // established (see `usque_nativetun_args`).
+            Engine::Usque => {
+                let mut args = vec!["-c".to_string(), config_arg];
+                args.extend(cyber6_core::generate::usque_nativetun_args(config_json));
+                args
+            }
         };
         let spec = CoreSpec::new(kind, Self::core_path(kind)?, args);
         if let Err(e) = self.supervisor.start(spec) {
@@ -1113,8 +1121,7 @@ impl PlatformOps for WindowsPlatform {
                 })
                 .ok_or_else(|| {
                     HelperError::Platform(
-                        "physical IPv6 default route vanished during Iran exclusion install"
-                            .into(),
+                        "physical IPv6 default route vanished during Iran exclusion install".into(),
                     )
                 })?;
             plan.extend(v6_specs.into_iter().map(|spec| (spec, iface6)));
@@ -1174,8 +1181,7 @@ impl PlatformOps for WindowsPlatform {
         // logged, not returned).
         let deadline = Instant::now() + timeout;
         let (mut v4_routes, mut v6_routes) = cyber6_core::iran_data::iran_exclusions_exact();
-        let (legacy_v4, legacy_v6) =
-            cyber6_core::iran_data::masque_iran_exclusions_aggregated();
+        let (legacy_v4, legacy_v6) = cyber6_core::iran_data::masque_iran_exclusions_aggregated();
         v4_routes.extend(legacy_v4);
         v6_routes.extend(legacy_v6);
         let mut first_err: Option<HelperError> = None;
@@ -1206,17 +1212,14 @@ impl PlatformOps for WindowsPlatform {
             .iter()
             .filter_map(|route| crate::route_plan::parse_cidr(route).ok())
             .collect();
-        if let Err(e) = delete_matching_raw(
-            false,
-            deadline,
-            "MASQUE Iran IPv6 removal",
-            |row, raw| {
+        if let Err(e) =
+            delete_matching_raw(false, deadline, "MASQUE Iran IPv6 removal", |row, raw| {
                 // SAFETY: Value arm of the LUID union.
                 Some(unsafe { raw.InterfaceLuid.Value }) != tunnel_luid
                     && !row.next_hop.is_unspecified()
                     && wanted6.contains(&(row.destination, row.prefix_len))
-            },
-        ) {
+            })
+        {
             first_err.get_or_insert(e);
         }
 

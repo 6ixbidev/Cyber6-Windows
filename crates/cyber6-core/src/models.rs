@@ -125,6 +125,13 @@ pub struct Profile {
     /// Last endpoint/SNI auto-scan time (epoch ms), WG/MASQUE only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_scan_at_ms: Option<i64>,
+    /// User-pinned config (Android v3.0.8 pin icon): pinned
+    /// configs sort right after the selected config. Older
+    /// stored profiles/backups have no `pinned` key and load
+    /// unpinned. Built-in-sub profiles are pinnable too; that
+    /// does not make them exportable (see [`crate::export`]).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Profile {
@@ -133,18 +140,20 @@ impl Profile {
     }
 }
 
-/// Selected config always first; the rest keep their given order
-/// (callers may ping-sort the tail, never the head).
+/// Selected config always first, then user-pinned configs,
+/// then the rest — each group keeping its given order
+/// (Android `ProfileOrdering.pinnedFirst`; callers may
+/// ping-sort the tail, never the head).
 pub fn selected_first<'a>(profiles: &'a [Profile], selected_id: Option<&str>) -> Vec<&'a Profile> {
     let mut out: Vec<&Profile> = Vec::with_capacity(profiles.len());
     if let Some(sel) = selected_id.and_then(|id| profiles.iter().find(|p| p.id == id)) {
         out.push(sel);
     }
-    out.extend(
-        profiles
-            .iter()
-            .filter(|p| Some(p.id.as_str()) != selected_id),
-    );
+    let rest = profiles
+        .iter()
+        .filter(|p| Some(p.id.as_str()) != selected_id);
+    out.extend(rest.clone().filter(|p| p.pinned));
+    out.extend(rest.filter(|p| !p.pinned));
     out
 }
 
@@ -320,6 +329,20 @@ pub struct Settings {
     /// Per-process tunnel mode: all / only listed / except listed.
     #[serde(default)]
     pub per_process_mode: PerProcessMode,
+    /// Config-list sort mode (default / ping / name), persisted
+    /// so the list reopens exactly as the user left it.
+    #[serde(default)]
+    pub config_sort_mode: ConfigSortMode,
+}
+
+/// Config-list sort mode chosen in the list header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfigSortMode {
+    #[default]
+    Default,
+    Ping,
+    Name,
 }
 
 /// Per-process tunnel selection mode (Android per-app equivalent).
@@ -388,6 +411,7 @@ impl Default for Settings {
             tunnel_processes: Vec::new(),
             iran_sites: Vec::new(),
             per_process_mode: PerProcessMode::All,
+            config_sort_mode: ConfigSortMode::Default,
         }
     }
 }
@@ -450,5 +474,64 @@ impl SelectedProfiles {
                 self.set(family, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(id: &str, pinned: bool) -> Profile {
+        Profile {
+            id: id.into(),
+            name: id.into(),
+            family: Family::V2ray,
+            protocol: Protocol::Vless,
+            server: "example.com".into(),
+            port: 443,
+            credential: None,
+            params: BTreeMap::new(),
+            raw_link: None,
+            subscription_id: None,
+            ping_ms: None,
+            created_at: 0,
+            tls_fragment: TlsFragmentMode::Off,
+            last_scan_at_ms: None,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn pinned_sorts_after_selected() {
+        let profiles = vec![
+            profile("a", false),
+            profile("b", true),
+            profile("sel", true),
+            profile("c", true),
+            profile("d", false),
+        ];
+        let ids: Vec<&str> = selected_first(&profiles, Some("sel"))
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ids, ["sel", "b", "c", "a", "d"]);
+        // No selection: pinned group first, stable.
+        let ids: Vec<&str> = selected_first(&profiles, None)
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ids, ["b", "sel", "c", "a", "d"]);
+    }
+
+    #[test]
+    fn pinned_defaults_false_for_old_json() {
+        let old = r#"{"id":"p","name":"P","family":"v2ray","protocol":"vless","server":"example.com","port":443}"#;
+        let p: Profile = serde_json::from_str(old).unwrap();
+        assert!(!p.pinned);
+        let mut p = p;
+        p.pinned = true;
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains("\"pinned\":true"));
+        assert!(serde_json::from_str::<Profile>(&text).unwrap().pinned);
     }
 }
