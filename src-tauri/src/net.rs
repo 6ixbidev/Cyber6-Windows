@@ -73,10 +73,12 @@ pub fn https_final_url(req: &HttpRequest) -> Result<(u16, String, String), Strin
 }
 
 fn https_inner(req: &HttpRequest, want_final_url: bool) -> Result<(u16, String, String), String> {
-    // Fractional seconds: as_secs() truncated 2.5 s probes
-    // to 2 s. curl accepts decimal --max-time/--connect-timeout.
-    let timeout_secs = format!("{:.3}", req.timeout.as_secs_f64().max(0.1));
-    let connect_secs = format!("{:.3}", req.timeout.as_secs_f64().clamp(0.1, 15.0));
+    // Whole seconds only: Windows curl parses --max-time under
+    // the system locale and rejects "30.000" on comma-decimal
+    // locales (see process::curl_timeout_arg).
+    let timeout_secs = cyber6_core::process::curl_timeout_arg(req.timeout);
+    let connect_secs =
+        cyber6_core::process::curl_timeout_arg(req.timeout.min(Duration::from_secs(15)));
     let mut cmd = Command::new(curl_path());
     cyber6_core::process::hide_console(&mut cmd);
     cmd.args([

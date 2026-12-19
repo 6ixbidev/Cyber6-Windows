@@ -132,7 +132,7 @@ impl CurlStream {
         cmd.args([
             "-sS",
             "--max-time",
-            &format!("{:.3}", deadline.as_secs_f64().max(0.1)),
+            &crate::process::curl_timeout_arg(deadline),
             "-A",
             "Cyber6-Windows",
             "-w",
@@ -205,7 +205,9 @@ impl CurlStream {
         }
         let size_download: u64 = fields[1].parse().unwrap_or(0);
         let size_upload: u64 = fields[2].parse().unwrap_or(0);
-        let time_total: f64 = fields[3].parse().unwrap_or(0.0);
+        // curl prints %{time_total} under the system locale too:
+        // accept a comma decimal separator.
+        let time_total: f64 = fields[3].replace(',', ".").parse().unwrap_or(0.0);
         Ok((
             size_download,
             size_upload,
